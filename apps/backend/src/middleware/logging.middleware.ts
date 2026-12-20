@@ -59,7 +59,6 @@ export interface LogEntry {
   userId?: string;
   traceId?: string;
   spanId?: string;
-  correlationId?: string;
   [key: string]: unknown;
 }
 

@@ -27,5 +27,17 @@ temp
 *.test.snap
 __snapshots__
 snapshots
-coverage
-.nyc_output
+
+# ── Local noise and generated artifacts (#1197–#1200 batch) ──────────────────
+# Keep pushes limited to reviewed work: editor/agent config, dispute scratch
+# files, snapshot folders, Playwright output, and generated bundle reports are
+# never committed from a working clone.
+.claude/
+.vscode/
+*.dispute.tmp
+*.tmp
+*-snapshots/
+**/playwright-report/
+**/test-results/
+**/visual-regression.spec.ts-snapshots/
+bundle-report.json

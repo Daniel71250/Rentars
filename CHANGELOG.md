@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — 2026-12-20
+
+#### #1197 — Service-worker updates and cache invalidation
+- Service-worker cache names are now derived from build-time version placeholders (`__SW_CACHE_VERSION__`, `__SW_REQUIRED_MIN_VERSION__`) that the Next.js build injects, so every deployment replaces stale caches instead of reusing `v1` forever.
+- Failed update precaches abort installation, retaining the last working service worker and its caches; obsolete versioned caches are deleted on activation.
+- The web app now prompts users when a new version is waiting. Reload is deferred while a booking is in progress (route- and form-level detection), so an update never interrupts a submission.
+
+#### #1198 — Search-engine metadata for public property pages
+- Canonical property URLs always use the listing slug; legacy UUID and stale-slug paths now issue a permanent 301 redirect to the canonical slug URL.
+- Property metadata, OpenGraph/Twitter cards, and JSON-LD are generated only from public-safe fields: absolute image URLs with a static OG fallback, city/country-only addresses, approximate coordinates, and availability-aware Offer status.
+- Draft, deleted, and private listings return 404 with a noindex payload and are excluded from the sitemap. Slug-less duplicate rows and redirect-only UUID paths are dropped from the sitemap, and robots now disallow admin, booking, and tokenised recovery/preference routes.
+
+#### #1200 — Privacy-filtered frontend error reporting
+- Client error reports are strictly allowlisted and bounded: messages, hrefs (query string and hash stripped), contexts, digests, and sanitized stacks are capped before submission; emails, tokens, card numbers, API keys, passwords, and file paths are redacted.
+- Reports are deduplicated, rate-limited client-side, sampled in production, and gated by environment. The client-error route now has its own server-side rate-limit budget and always answers 204, even when log persistence fails.
+- Backend `X-Request-Id` correlation IDs are captured from API responses and attached to subsequent reports, so diagnostics can join a browser failure to the failing request.
+
+### Performance — 2026-12-20
+
+#### #1199 — Route-level bundle budgets and deferred heavy code
+- Navbar wallet components load through `next/dynamic` (client-only), keeping wallet UI out of the initial public-route JavaScript.
+- The Stellar SDK is imported lazily inside the wallet/escrow helpers that need it; the already-lazy Freighter, Leaflet, and Recharts paths are unchanged.
+- Added a real bundle-size checker: per-route JavaScript totals are computed from `.next/build-manifest.json` / `.next/app-build-manifest.json`, compared against `performance-budgets.json` budgets, reported per route, and enforced when `BUNDLE_BUDGET_ENFORCE=1` so CI records repeatable size evidence.
+
 ### Security — 2026-11-20
 
 #### #911 — Account email verification end to end

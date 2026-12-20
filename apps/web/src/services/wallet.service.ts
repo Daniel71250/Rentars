@@ -1,5 +1,4 @@
 import { signWithFreighter, getNetworkPassphrase, FreighterError } from '@/lib/freighter-utils';
-import * as StellarSdk from '@stellar/stellar-sdk';
 import { getHorizonServer } from '@/lib/stellar';
 
 export interface TransactionSignRequest {
@@ -13,6 +12,19 @@ export interface TransactionSignResponse {
 }
 
 /**
+ * Load the Stellar SDK lazily and cache the module (#1199). Wallet signing is
+ * the only consumer here, so the SDK stays out of the initial route bundles.
+ */
+let stellarSdkPromise: Promise<typeof import('@stellar/stellar-sdk')> | null = null;
+
+async function loadStellarSdk(): Promise<typeof import('@stellar/stellar-sdk')> {
+  if (!stellarSdkPromise) {
+    stellarSdkPromise = import('@stellar/stellar-sdk');
+  }
+  return stellarSdkPromise;
+}
+
+/**
  * Sign a payment transaction for USDC transfer
  */
 export async function signUSDCPaymentTransaction(
@@ -22,7 +34,8 @@ export async function signUSDCPaymentTransaction(
   network: 'testnet' | 'mainnet' = 'testnet'
 ): Promise<TransactionSignResponse> {
   try {
-    const server = getHorizonServer(network);
+    const StellarSdk = await loadStellarSdk();
+    const server = await getHorizonServer(network);
     const passphrase = getNetworkPassphrase(network);
 
     // Get the sender's account info
@@ -76,7 +89,8 @@ export async function signEscrowFundingTransaction(
   network: 'testnet' | 'mainnet' = 'testnet'
 ): Promise<TransactionSignResponse> {
   try {
-    const server = getHorizonServer(network);
+    const StellarSdk = await loadStellarSdk();
+    const server = await getHorizonServer(network);
     const passphrase = getNetworkPassphrase(network);
 
     const sourceAccount = await server.loadAccount(senderPublicKey);
@@ -117,7 +131,8 @@ export async function signEscrowReleaseTransaction(
   network: 'testnet' | 'mainnet' = 'testnet'
 ): Promise<TransactionSignResponse> {
   try {
-    const server = getHorizonServer(network);
+    const StellarSdk = await loadStellarSdk();
+    const server = await getHorizonServer(network);
     const passphrase = getNetworkPassphrase(network);
 
     const sourceAccount = await server.loadAccount(ownerPublicKey);
@@ -157,6 +172,7 @@ export async function verifySignedTransaction(
   network: 'testnet' | 'mainnet' = 'testnet'
 ): Promise<boolean> {
   try {
+    const StellarSdk = await loadStellarSdk();
     const tx = StellarSdk.TransactionBuilder.fromXDR(signedXdr, getNetworkPassphrase(network));
     return !!tx;
   } catch (error) {
@@ -173,7 +189,7 @@ export async function getUSDCBalance(
   network: 'testnet' | 'mainnet' = 'testnet'
 ): Promise<string> {
   try {
-    const server = getHorizonServer(network);
+    const server = await getHorizonServer(network);
     const account = await server.loadAccount(walletAddress);
 
     // Find USDC balance

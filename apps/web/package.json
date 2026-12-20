@@ -23,7 +23,9 @@
     "test:sw": "vitest run src/lib/service-worker.test.ts",
     "playwright": "playwright",
     "docker:build": "docker build -t rentars-web .",
-    "docker:run": "docker run --rm -p 3000:3000 --env-file .env.local rentars-web"
+    "docker:run": "docker run --rm -p 3000:3000 --env-file .env.local rentars-web",
+    "bundle:check": "yarn test --run src/tests/bundle-budget.test.ts",
+    "test:bundle": "yarn bundle:check"
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.2.4",

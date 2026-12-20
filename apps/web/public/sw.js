@@ -12,10 +12,11 @@
  * When offline, stale cached content is marked and unsafe mutations are disabled.
  */
 
-// Version identifier. A build step may inject a concrete value by replacing the
-// fallback below (e.g. `const CACHE_VERSION = 'v1.2.3';`). When no injection
-// happens we fall back to a static version so the SW still works.
-const CACHE_VERSION = 'v1';
+// Version identifier. The build replaces the placeholder literals below with the
+// current deployment id (see ServiceWorkerVersionPlugin in next.config.ts), so
+// every deployment gets fresh cache names and stale assets are evicted on
+// activate. The placeholder values are never shipped as-is in production.
+const CACHE_VERSION = '__SW_CACHE_VERSION__';
 const STATIC_CACHE = `rentars-static-${CACHE_VERSION}`;
 const RUNTIME_CACHE = `rentars-runtime-${CACHE_VERSION}`;
 const PUBLIC_PAGE_CACHE = `rentars-public-pages-${CACHE_VERSION}`;
@@ -26,7 +27,7 @@ const USER_CACHES = [RUNTIME_CACHE, PUBLIC_PAGE_CACHE];
 // When set (e.g. injected by a build), tells the page that an immediate reload
 // is required for compatibility with the backend. Empty string means no forced
 // reload is needed.
-const REQUIRED_MIN_VERSION = '';
+const REQUIRED_MIN_VERSION = '__SW_REQUIRED_MIN_VERSION__';
 
 const STATIC_ASSETS = [
   '/',

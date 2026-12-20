@@ -18,6 +18,9 @@ const clientErrorSchema = z.object({
   timestamp: z.string().datetime().optional(),
   // Optional correlation ID forwarded from the browser (echoed from X-Request-Id)
   requestId: z.string().max(64).optional(),
+  // Pre-redacted, pre-truncated stack from the browser logger. Never trusted
+  // verbatim: it is bounded again here before it reaches logs or the DB.
+  stack: z.string().max(1000).optional(),
 });
 
 /**
@@ -28,8 +31,11 @@ const clientErrorSchema = z.object({
  *
  * Security guarantees:
  * - Payload is validated and strictly bounded before persistence.
- * - No raw stack traces accepted — only the pre-sanitised message.
- * - Rate limiting is applied by the general limiter in the middleware chain.
+ * - Oversized messages/stacks are accepted with 204 but never logged or
+ *   persisted, so bloated payloads cannot inflate log storage.
+ * - Persistence failures never surface to the client and never throw — a
+ *   logging/DB outage must not create an error-reporting error loop.
+ * - Rate limiting is applied by the dedicated clientError limiter.
  * - Always returns 204 so attackers cannot probe the system via response differences.
  */
 export async function receiveClientError(req: Request, res: Response): Promise<void> {
@@ -41,12 +47,22 @@ export async function receiveClientError(req: Request, res: Response): Promise<v
     return;
   }
 
-  const { message, href, digest, context, timestamp, requestId: clientRequestId } = parsed.data;
+  const {
+    message,
+    href,
+    digest,
+    context,
+    timestamp,
+    requestId: clientRequestId,
+    stack,
+  } = parsed.data;
 
   // Use the server-assigned request-ID if the client didn't supply one
   const serverRequestId = (req as RequestWithId).requestId;
   const correlationId = clientRequestId ?? serverRequestId;
   const contextLabel = context ?? 'unknown';
+  // Truncate again server-side: the payload bound is a contract, not a trust anchor.
+  const boundedStack = stack ? stack.slice(0, 1000) : undefined;
 
   // Emit a structured log entry for log-aggregation pipelines
   structuredLog({
@@ -58,6 +74,7 @@ export async function receiveClientError(req: Request, res: Response): Promise<v
     context: contextLabel,
     href: href ?? '',
     digest: digest ?? '',
+    stack: boundedStack ?? '',
     reportedAt: timestamp ?? new Date().toISOString(),
   });
 
@@ -65,19 +82,25 @@ export async function receiveClientError(req: Request, res: Response): Promise<v
   incCounter(clientErrorsTotal, { context: contextLabel });
 
   // Persist to the blockchain_logs table (best-effort — failure must not surface to client)
-  await loggingService.logBlockchainOperation(
-    'client_error',
-    {
-      source: 'browser',
-      context: contextLabel,
-      href: href ?? '',
-      digest: digest ?? '',
-      correlationId: correlationId ?? '',
-      reportedAt: timestamp ?? new Date().toISOString(),
-    },
-    undefined,
-    message,
-  );
+  try {
+    await loggingService.logBlockchainOperation(
+      'client_error',
+      {
+        source: 'browser',
+        context: contextLabel,
+        href: href ?? '',
+        digest: digest ?? '',
+        correlationId: correlationId ?? '',
+        stack: boundedStack ?? '',
+        reportedAt: timestamp ?? new Date().toISOString(),
+      },
+      undefined,
+      message,
+    );
+  } catch {
+    // Swallow persistence/logging failures: answering 204 without throwing
+    // keeps the reporting path free of feedback loops.
+  }
 
   // Always 204 — consistent response prevents enumeration
   res.status(204).end();
