@@ -9,6 +9,45 @@
 
 import { z } from 'zod';
 
+// ── Secret handling ───────────────────────────────────────────────────────────
+
+/**
+ * Environment variables whose values must never appear in logs, error
+ * messages or diagnostics.  Any occurrence of these values in a validation
+ * message is replaced with a redaction marker before output.
+ */
+export const SECRET_ENV_KEYS = [
+  'SUPABASE_SERVICE_ROLE_KEY',
+  'JWT_SECRET',
+  'REDIS_URL',
+  'TRUSTLESS_WORK_API_KEY',
+  'GEOCODING_API_KEY',
+  'HCAPTCHA_SECRET_KEY',
+  'EMAIL_WEBHOOK_SECRET',
+  'CALENDAR_FEED_SECRET',
+  'METRICS_TOKEN',
+  'PROBE_TEST_PASSWORD',
+  'PROBE_BOOKING_PASSWORD',
+  'CONTRACT_MANIFEST_SIGNATURE',
+] as const;
+
+const REDACTED = '[REDACTED]';
+
+/**
+ * Remove any configured secret value from a diagnostic string.  Values
+ * shorter than 4 characters are ignored to avoid mangling ordinary words.
+ */
+export function redactSecrets(message: string, source: NodeJS.ProcessEnv = process.env): string {
+  let out = message;
+  for (const key of SECRET_ENV_KEYS) {
+    const value = source[key];
+    if (typeof value === 'string' && value.length >= 4) {
+      out = out.split(value).join(REDACTED);
+    }
+  }
+  return out;
+}
+
 // ── Schema ────────────────────────────────────────────────────────────────────
 
 const envSchema = z.object({
@@ -198,7 +237,14 @@ const envSchema = z.object({
     }),
 
   // ── Trustless Work (escrow) ────────────────────────────────────────────────
-  TRUSTLESS_WORK_API_URL: z.string().url().optional(),
+  // Optional integration.  It must be enabled or disabled explicitly via
+  // TRUSTLESS_WORK_ENABLED; when enabled both URL and API key are required.
+  TRUSTLESS_WORK_ENABLED: z
+    .enum(['true', 'false'], {
+      errorMap: () => ({ message: "TRUSTLESS_WORK_ENABLED must be 'true' or 'false'" }),
+    })
+    .optional(),
+  TRUSTLESS_WORK_API_URL: z.string().url('TRUSTLESS_WORK_API_URL must be a valid URL').optional(),
   TRUSTLESS_WORK_API_KEY: z.string().optional(),
 
   // ── Escrow state ownership / evidence ─────────────────────────────────────
@@ -346,14 +392,35 @@ const envSchema = z.object({
     }),
 
   // ── Geocoding ─────────────────────────────────────────────────────────────
+  // Optional integration.  Must be enabled or disabled explicitly via
+  // GEOCODING_ENABLED; when enabled GEOCODING_API_KEY is required.
+  GEOCODING_ENABLED: z
+    .enum(['true', 'false'], {
+      errorMap: () => ({ message: "GEOCODING_ENABLED must be 'true' or 'false'" }),
+    })
+    .optional(),
   GEOCODING_API_KEY: z.string().optional(),
+
   // hCaptcha bot protection (set HCAPTCHA_ENABLED=false to bypass in dev)
+  // Optional integration.  Must be enabled or disabled explicitly via
+  // HCAPTCHA_ENABLED; when enabled HCAPTCHA_SECRET_KEY is required.
   HCAPTCHA_SECRET_KEY: z.string().optional(),
-  HCAPTCHA_ENABLED: z.string().optional(),
+  HCAPTCHA_ENABLED: z
+    .enum(['true', 'false'], {
+      errorMap: () => ({ message: "HCAPTCHA_ENABLED must be 'true' or 'false'" }),
+    })
+    .optional(),
 
   // ── Email webhook ─────────────────────────────────────────────────────────
   // HMAC-SHA256 secret used to verify inbound delivery-status webhooks from
   // the SMTP/ESP provider.  When unset all webhook requests are rejected.
+  // Optional integration: must be enabled or disabled explicitly via
+  // EMAIL_WEBHOOK_ENABLED; when enabled EMAIL_WEBHOOK_SECRET is required.
+  EMAIL_WEBHOOK_ENABLED: z
+    .enum(['true', 'false'], {
+      errorMap: () => ({ message: "EMAIL_WEBHOOK_ENABLED must be 'true' or 'false'" }),
+    })
+    .optional(),
   EMAIL_WEBHOOK_SECRET: z.string().optional(),
 
   // ── Booking rate limits ────────────────────────────────────────────────────
@@ -627,6 +694,68 @@ const envSchema = z.object({
     });
   }
 
+  // ── Optional integrations ────────────────────────────────────────────────
+  // Optional integrations must be explicitly enabled or disabled so a
+  // forgotten variable cannot silently activate a half-configured provider.
+  const integrationChecks: Array<{
+    flag: 'TRUSTLESS_WORK_ENABLED' | 'GEOCODING_ENABLED' | 'HCAPTCHA_ENABLED' | 'EMAIL_WEBHOOK_ENABLED';
+    required: Array<{ key: string; present: boolean }>;
+  }> = [
+    {
+      flag: 'TRUSTLESS_WORK_ENABLED',
+      required: [
+        { key: 'TRUSTLESS_WORK_API_URL', present: Boolean(value.TRUSTLESS_WORK_API_URL) },
+        { key: 'TRUSTLESS_WORK_API_KEY', present: Boolean(value.TRUSTLESS_WORK_API_KEY) },
+      ],
+    },
+    {
+      flag: 'GEOCODING_ENABLED',
+      required: [{ key: 'GEOCODING_API_KEY', present: Boolean(value.GEOCODING_API_KEY) }],
+    },
+    {
+      flag: 'HCAPTCHA_ENABLED',
+      required: [{ key: 'HCAPTCHA_SECRET_KEY', present: Boolean(value.HCAPTCHA_SECRET_KEY) }],
+    },
+    {
+      flag: 'EMAIL_WEBHOOK_ENABLED',
+      required: [{ key: 'EMAIL_WEBHOOK_SECRET', present: Boolean(value.EMAIL_WEBHOOK_SECRET) }],
+    },
+  ];
+
+  for (const { flag, required } of integrationChecks) {
+    const flagValue = value[flag];
+    const anyConfigured = required.some((r) => r.present);
+
+    if (flagValue === undefined) {
+      if (anyConfigured) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [flag],
+          message: `${flag} must be set explicitly to "true" or "false" (its credentials are already configured)`,
+        });
+      }
+      continue;
+    }
+
+    if (flagValue === 'true') {
+      for (const r of required) {
+        if (!r.present) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [r.key],
+            message: `${r.key} is required when ${flag}="true"`,
+          });
+        }
+      }
+    } else if (anyConfigured) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [flag],
+        message: `${flag}="false" but its credentials are still configured — remove them or set ${flag}="true"`,
+      });
+    }
+  }
+
   // ── Stellar network consistency ─────────────────────────────────────────
   // STELLAR_NETWORK has no silent default.  Local development may opt into
   // the testnet default explicitly; every other environment must declare it.
@@ -640,6 +769,25 @@ const envSchema = z.object({
         message:
           'STELLAR_NETWORK is required (set it to "testnet" or "mainnet"; ' +
           'local development may opt into the testnet default with STELLAR_ALLOW_LOCAL_DEFAULTS=true)',
+      });
+    }
+  }
+
+  // Mainnet always requires the production contract IDs, regardless of
+  // NODE_ENV — a mainnet deployment without them cannot process payments.
+  if (value.STELLAR_NETWORK === 'mainnet') {
+    if (!value.PROPERTY_LISTING_CONTRACT_ID) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['PROPERTY_LISTING_CONTRACT_ID'],
+        message: 'PROPERTY_LISTING_CONTRACT_ID is required when STELLAR_NETWORK="mainnet"',
+      });
+    }
+    if (!value.BOOKING_CONTRACT_ID) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['BOOKING_CONTRACT_ID'],
+        message: 'BOOKING_CONTRACT_ID is required when STELLAR_NETWORK="mainnet"',
       });
     }
   }
@@ -712,6 +860,15 @@ const envSchema = z.object({
   // Production must name its browser origins explicitly. The development default
   // (localhost) must never become the production allowlist by omission.
   if (value.NODE_ENV !== 'production') return;
+
+  // Production must not rely on the localhost RPC override.
+  if (value.STELLAR_RPC_URL && !value.STELLAR_RPC_URL.startsWith('https://')) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['STELLAR_RPC_URL'],
+      message: 'STELLAR_RPC_URL must use https:// in production',
+    });
+  }
 
   // Production must verify contract IDs against a manifest when one is
   // configured, and must never run with escrow evidence checks disabled.
@@ -808,29 +965,55 @@ export type Environment = z.infer<typeof envSchema>;
 
 // ── Validation ────────────────────────────────────────────────────────────────
 
+/** Result of validating an environment source. */
+export type EnvValidationResult =
+  | { success: true; data: Environment }
+  | { success: false; errors: Array<{ field: string; message: string }>; formatted: string };
+
+/**
+ * Validate an environment source (defaults to `process.env`) and return
+ * either the parsed configuration or an aggregated, secret-redacted list of
+ * issues.  Never throws and never includes secret values in its output.
+ */
+export function validateEnvironment(source: NodeJS.ProcessEnv = process.env): EnvValidationResult {
+  const result = envSchema.safeParse(source);
+
+  if (result.success) {
+    return { success: true, data: Object.freeze(result.data) as Environment };
+  }
+
+  const errors = result.error.issues.map((issue) => ({
+    field: issue.path.length > 0 ? issue.path.join('.') : '(root)',
+    message: redactSecrets(issue.message, source),
+  }));
+
+  const lines: string[] = [
+    '',
+    '❌  Environment validation failed — fix the issues below before starting the server:',
+    '',
+  ];
+  for (const { field, message } of errors) {
+    lines.push(`  • ${field}: ${message}`);
+  }
+  lines.push('');
+
+  return { success: false, errors, formatted: redactSecrets(lines.join('\n'), source) };
+}
+
 /**
  * Parse and validate all environment variables.
  * Logs every problem aggregated together, then exits with code 1 so the
  * container/process doesn't start in a broken state.
  */
 function validateEnv(): Environment {
-  const result = envSchema.safeParse(process.env);
+  const result = validateEnvironment(process.env);
 
   if (!result.success) {
-    const lines: string[] = ['', '❌  Environment validation failed — fix the issues below before starting the server:', ''];
-
-    for (const issue of result.error.issues) {
-      const path = issue.path.length > 0 ? issue.path.join('.') : '(root)';
-      lines.push(`  • ${path}: ${issue.message}`);
-    }
-
-    lines.push('');
-    console.error(lines.join('\n'));
+    console.error(result.formatted);
     process.exit(1);
   }
 
-  // Freeze so accidental mutation is caught at runtime
-  return Object.freeze(result.data) as Environment;
+  return result.data;
 }
 
 export const env: Readonly<Environment> = validateEnv();

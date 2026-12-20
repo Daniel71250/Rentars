@@ -57,6 +57,14 @@ export interface DeprecatedEndpoint {
    *   Link: <url>; rel="successor-version"
    */
   successor?: string;
+
+  /**
+   * Optional human-readable note describing the migration path.
+   * Surfaced in the generated OpenAPI operation description so that
+   * consumers of the published spec see the same guidance as callers
+   * inspecting the response headers.
+   */
+  note?: string;
 }
 
 /**
@@ -86,6 +94,65 @@ export const DEPRECATED_ENDPOINTS: DeprecatedEndpoint[] = [
  */
 function toHttpDate(iso: string): string {
   return new Date(iso).toUTCString();
+}
+
+/**
+ * Shape consumed by the OpenAPI generator / drift validator.
+ *
+ * The generator reads `DEPRECATED_ENDPOINTS` and emits, for every matching
+ * operation:
+ *   - `deprecated: true`
+ *   - `x-deprecated-at`  (ISO 8601)
+ *   - `x-sunset-at`      (ISO 8601, when set)
+ *   - `x-successor`      (when set)
+ *   - a `Deprecation` / `Sunset` / `Link` header description
+ *
+ * Keeping this derived from the same registry guarantees the published spec
+ * and the runtime headers can never disagree.
+ */
+export interface OpenApiDeprecationMetadata {
+  /** Route key as registered in DEPRECATED_ENDPOINTS. */
+  key: string;
+  /** ISO 8601 timestamp when the endpoint was marked deprecated. */
+  deprecatedAt: string;
+  /** ISO 8601 timestamp when the endpoint will be removed, if known. */
+  sunsetAt?: string;
+  /** Replacement endpoint URL, if known. */
+  successor?: string;
+  /** Optional migration note. */
+  note?: string;
+}
+
+/**
+ * Return the deprecation metadata for every registered endpoint in a form
+ * that the OpenAPI generator can consume directly.
+ */
+export function getOpenApiDeprecationMetadata(): OpenApiDeprecationMetadata[] {
+  return DEPRECATED_ENDPOINTS.map((entry) => ({
+    key: entry.key,
+    deprecatedAt: entry.deprecatedAt,
+    ...(entry.sunsetAt ? { sunsetAt: entry.sunsetAt } : {}),
+    ...(entry.successor ? { successor: entry.successor } : {}),
+    ...(entry.note ? { note: entry.note } : {}),
+  }));
+}
+
+/**
+ * Look up the deprecation metadata for a single route key, if registered.
+ * Useful for the OpenAPI generator when walking the route tree.
+ */
+export function getDeprecationForRoute(
+  routeKey: string,
+): OpenApiDeprecationMetadata | undefined {
+  const entry = findEntry(routeKey);
+  if (!entry) return undefined;
+  return {
+    key: entry.key,
+    deprecatedAt: entry.deprecatedAt,
+    ...(entry.sunsetAt ? { sunsetAt: entry.sunsetAt } : {}),
+    ...(entry.successor ? { successor: entry.successor } : {}),
+    ...(entry.note ? { note: entry.note } : {}),
+  };
 }
 
 /**
@@ -171,4 +238,16 @@ export function autoDeprecationHeaders(
   }
 
   next();
+}
+
+/**
+ * Express middleware that exposes the deprecation registry to the OpenAPI
+ * generator / drift validator.  Mounting this is optional; the generator can
+ * also import `getOpenApiDeprecationMetadata()` directly.
+ */
+export function deprecationMetadataHandler(
+  _req: Request,
+  res: Response,
+): void {
+  res.json({ deprecatedEndpoints: getOpenApiDeprecationMetadata() });
 }

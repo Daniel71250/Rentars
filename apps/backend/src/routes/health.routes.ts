@@ -155,15 +155,22 @@ router.get('/health/ready', async (_req: Request, res: Response) => {
     blockchain: toHealthStatus(blockchainResult),
   };
 
+  // Redis is shared by the cache (fail-open) and the rate limiter (fail-closed).
+  // A cache outage degrades reads but must not take the API out of rotation;
+  // limiter unavailability is a security-control signal reported separately.
+  const cacheStatus: HealthStatus = checks.redis;
+  const limiterStatus: HealthStatus = checks.redis;
+
   // Validate the contract registry inline so the readiness probe catches any
   // startup misconfiguration that slipped past the early-exit validation.
   const registryErrors = validateContractRegistry(false /* non-strict — warn only */);
   const contractRegistryStatus: HealthStatus =
     registryErrors.length === 0 ? 'ok' : 'error';
 
-  // Database is always required; others are optional
-  const notReady = checks.database === 'error' ||
-    (process.env.REDIS_URL && checks.redis === 'error');
+  // Database is always required. Redis cache degradation is reported but does
+  // not make the API unready; limiter unavailability is surfaced as a distinct
+  // security-control signal rather than a readiness failure.
+  const notReady = checks.database === 'error';
 
   const escrowProvider = getEscrowProviderHealth(checks.blockchain);
 
@@ -178,6 +185,18 @@ router.get('/health/ready', async (_req: Request, res: Response) => {
       ...(registryErrors.length > 0 && {
         contractRegistryErrors: registryErrors.map((e) => `${e.contract}.${e.field}: ${e.message}`),
       }),
+    },
+    cache: {
+      status: cacheStatus,
+      degraded: cacheStatus === 'error',
+      policy: 'fail_open',
+    },
+    securityControls: {
+      rateLimiter: {
+        status: limiterStatus,
+        degraded: limiterStatus === 'error',
+        policy: 'fail_closed',
+      },
     },
     providers: {
       escrow: escrowProvider,

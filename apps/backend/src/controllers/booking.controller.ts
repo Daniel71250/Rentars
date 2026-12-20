@@ -16,6 +16,8 @@ import {
   validateToken as validateCalendarToken,
   revokeToken as revokeCalendarToken,
 } from '@/services/calendarToken.service.js';
+import { sendError } from '@/utils/errorResponse.js';
+import { ErrorCode } from '@/types/errorCodes.js';
 
 /**
  * The authenticated caller, from the JWT populated by `authenticate`. Returns
@@ -54,25 +56,60 @@ function bookingErrorStatus(
 }
 
 /**
- * Builds the JSON body for a failed booking-service result. Conflict responses
- * use the stable message so no competing-tenant information leaks.
+ * Maps a booking-service error code onto the shared public error code.
  */
-function bookingErrorBody(result: {
-  error?: string;
-  code?: string;
-  conflict?: boolean;
-  details?: unknown;
-}): Record<string, unknown> {
-  if (result.code === BookingErrorCode.BOOKING_CONFLICT || result.conflict) {
-    return { error: BOOKING_CONFLICT_MESSAGE, code: BookingErrorCode.BOOKING_CONFLICT };
+function publicBookingErrorCode(code?: string): string {
+  switch (code) {
+    case BookingErrorCode.BOOKING_CONFLICT:
+      return ErrorCode.BOOKING_CONFLICT;
+    case BookingErrorCode.BOOKING_NOT_FOUND:
+      return ErrorCode.BOOKING_NOT_FOUND;
+    case BookingErrorCode.FORBIDDEN:
+      return ErrorCode.FORBIDDEN;
+    case BookingErrorCode.VALIDATION_ERROR:
+      return ErrorCode.VALIDATION_ERROR;
+    default:
+      return code ?? ErrorCode.VALIDATION_ERROR;
   }
-  return { error: result.error, code: result.code, details: result.details };
+}
+
+/**
+ * Sends a failed booking-service result using the shared error envelope.
+ * Conflict responses use the stable message so no competing-tenant
+ * information leaks.
+ */
+function sendBookingError(
+  req: Request,
+  res: Response,
+  result: {
+    error?: string;
+    code?: string;
+    conflict?: boolean;
+    details?: unknown;
+    statusCode?: number;
+  },
+  statusCode: number,
+): void {
+  if (result.code === BookingErrorCode.BOOKING_CONFLICT || result.conflict) {
+    sendError(req, res, {
+      status: 409,
+      code: ErrorCode.BOOKING_CONFLICT,
+      message: BOOKING_CONFLICT_MESSAGE,
+    });
+    return;
+  }
+  sendError(req, res, {
+    status: statusCode,
+    code: publicBookingErrorCode(result.code),
+    message: result.error ?? 'Booking request failed',
+    details: result.details,
+  });
 }
 
 export async function listUserBookings(req: AuthRequest, res: Response): Promise<void> {
   const userId = req.userId;
   if (!userId) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
@@ -90,7 +127,11 @@ export async function listUserBookings(req: AuthRequest, res: Response): Promise
 
   const result = await bookingService.getUserBookings(userId, page, pageSize, status, sort, order);
   if (!result.success) {
-    res.status(400).json({ error: result.error });
+    sendError(req, res, {
+      status: 400,
+      code: ErrorCode.VALIDATION_ERROR,
+      message: result.error ?? 'Invalid booking query',
+    });
     return;
   }
 
@@ -107,7 +148,7 @@ export async function listUserBookings(req: AuthRequest, res: Response): Promise
 export async function requestModification(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string } }).user;
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
@@ -132,7 +173,7 @@ export async function requestModification(req: Request, res: Response): Promise<
       result.error?.startsWith('Forbidden') ? 403
       : result.error === 'Booking not found'  ? 404
       : bookingErrorStatus(result);
-    res.status(statusCode).json(bookingErrorBody(result));
+    sendBookingError(req, res, result, statusCode);
     return;
   }
 
@@ -148,7 +189,7 @@ export async function requestModification(req: Request, res: Response): Promise<
 export async function acceptModification(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string } }).user;
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
@@ -159,7 +200,7 @@ export async function acceptModification(req: Request, res: Response): Promise<v
       result.error?.startsWith('Forbidden') ? 403
       : result.error === 'Booking not found' || result.error === 'Modification request not found' ? 404
       : bookingErrorStatus(result);
-    res.status(statusCode).json(bookingErrorBody(result));
+    sendBookingError(req, res, result, statusCode);
     return;
   }
 
@@ -175,7 +216,7 @@ export async function acceptModification(req: Request, res: Response): Promise<v
 export async function declineModification(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string } }).user;
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
@@ -186,7 +227,7 @@ export async function declineModification(req: Request, res: Response): Promise<
       result.error?.startsWith('Forbidden') ? 403
       : result.error === 'Booking not found' || result.error === 'Modification request not found' ? 404
       : 400;
-    res.status(statusCode).json({ error: result.error });
+    sendBookingError(req, res, result, statusCode);
     return;
   }
 
@@ -202,14 +243,14 @@ export async function declineModification(req: Request, res: Response): Promise<
 export async function getBooking(req: Request, res: Response): Promise<void> {
   const actor = bookingActor(req);
   if (!actor) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
   const result = await bookingService.getBookingForActor(req.params.id, actor);
 
   if (!result.success) {
-    res.status(result.statusCode ?? 404).json({ error: result.error });
+    sendBookingError(req, res, result, result.statusCode ?? 404);
     return;
   }
 
@@ -224,14 +265,14 @@ export async function getBooking(req: Request, res: Response): Promise<void> {
 export async function getBookingStatusHistory(req: Request, res: Response): Promise<void> {
   const actor = bookingActor(req);
   if (!actor) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
   const result = await bookingService.getBookingStatusHistoryForActor(req.params.id, actor);
 
   if (!result.success) {
-    res.status(result.statusCode ?? 404).json({ error: result.error });
+    sendBookingError(req, res, result, result.statusCode ?? 404);
     return;
   }
 
@@ -246,12 +287,17 @@ export async function createBooking(req: Request, res: Response): Promise<void> 
   // ── Idempotency check ───────────────────────────────────────────────────────
   if (idempotencyKey) {
     if (typeof idempotencyKey !== 'string' || idempotencyKey.trim() === '') {
-      res.status(400).json({ error: 'Idempotency-Key header must be a non-empty string' });
+      sendError(req, res, {
+        status: 400,
+        code: ErrorCode.VALIDATION_ERROR,
+        message: 'Idempotency-Key header must be a non-empty string',
+        details: [{ field: 'Idempotency-Key', message: 'Must be a non-empty string' }],
+      });
       return;
     }
 
     if (!userId) {
-      res.status(401).json({ error: 'Unauthorized' });
+      sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
       return;
     }
 
@@ -265,8 +311,11 @@ export async function createBooking(req: Request, res: Response): Promise<void> 
       // Financial operations must fail closed: without a durable claim we cannot
       // guarantee that a retry will not create a second pending booking.
       console.error('[idempotency] lock error:', lockResult.error);
-      res.status(503).json({
-        error: 'Booking could not be safely started. Please retry with the same Idempotency-Key.',
+      sendError(req, res, {
+        status: 503,
+        code: ErrorCode.SERVICE_UNAVAILABLE,
+        message: 'Booking could not be safely started. Please retry with the same Idempotency-Key.',
+        retryable: true,
       });
       return;
     } else if (lockResult.data) {
@@ -277,8 +326,10 @@ export async function createBooking(req: Request, res: Response): Promise<void> 
 
         if (record.request_hash !== requestHash) {
           // Same key, different payload → reject to prevent silent mutation.
-          res.status(422).json({
-            error:
+          sendError(req, res, {
+            status: 422,
+            code: ErrorCode.IDEMPOTENCY_KEY_REUSED,
+            message:
               'Idempotency-Key has already been used with a different request payload. ' +
               'Use a new key for a different booking request.',
           });
@@ -287,10 +338,13 @@ export async function createBooking(req: Request, res: Response): Promise<void> 
 
         if (record.status === 'processing') {
           // Another request is still in flight with the same key.
-          res.status(409).json({
-            error:
+          sendError(req, res, {
+            status: 409,
+            code: ErrorCode.IDEMPOTENCY_IN_PROGRESS,
+            message:
               'A request with this Idempotency-Key is already being processed. ' +
               'Retry after a short delay.',
+            retryable: true,
           });
           return;
         }
@@ -313,7 +367,7 @@ export async function createBooking(req: Request, res: Response): Promise<void> 
         // Release the processing lock so the caller can retry.
         await releaseKey(claimedId);
         const status = bookingErrorStatus(result);
-        res.status(status).json(bookingErrorBody(result));
+        sendBookingError(req, res, result, status);
         return;
       }
 
@@ -336,7 +390,7 @@ export async function createBooking(req: Request, res: Response): Promise<void> 
 
   if (!result.success) {
     const status = bookingErrorStatus(result);
-    res.status(status).json(bookingErrorBody(result));
+    sendBookingError(req, res, result, status);
     return;
   }
 
@@ -353,7 +407,7 @@ export async function createBooking(req: Request, res: Response): Promise<void> 
 export async function cancelBooking(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string; role?: string } }).user;
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
@@ -372,7 +426,7 @@ export async function cancelBooking(req: Request, res: Response): Promise<void> 
             ? 409
             : bookingErrorStatus(result));
 
-    res.status(statusCode).json(bookingErrorBody(result));
+    sendBookingError(req, res, result, statusCode);
     return;
   }
 
@@ -385,7 +439,7 @@ export async function cancelBooking(req: Request, res: Response): Promise<void> 
 export async function confirmBooking(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string; role?: string } }).user;
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
@@ -393,7 +447,7 @@ export async function confirmBooking(req: Request, res: Response): Promise<void>
 
   if (!result.success) {
     const statusCode = result.statusCode ?? (result.error?.startsWith('Forbidden') ? 403 : bookingErrorStatus(result));
-    res.status(statusCode).json(bookingErrorBody(result));
+    sendBookingError(req, res, result, statusCode);
     return;
   }
 
@@ -409,7 +463,7 @@ export async function confirmBooking(req: Request, res: Response): Promise<void>
 export async function completeBooking(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string; role?: string } }).user;
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
@@ -420,7 +474,7 @@ export async function completeBooking(req: Request, res: Response): Promise<void
       (result.error?.startsWith('Forbidden') ? 403
       : result.error === 'Booking not found'  ? 404
       : 400);
-    res.status(statusCode).json({ error: result.error });
+    sendBookingError(req, res, result, statusCode);
     return;
   }
 
@@ -437,7 +491,7 @@ export async function completeBooking(req: Request, res: Response): Promise<void
 export async function disputeBooking(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string } }).user;
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
@@ -449,7 +503,7 @@ export async function disputeBooking(req: Request, res: Response): Promise<void>
       result.error?.startsWith('Forbidden') ? 403
       : result.error === 'Booking not found'  ? 404
       : 400;
-    res.status(statusCode).json({ error: result.error });
+    sendBookingError(req, res, result, statusCode);
     return;
   }
 
@@ -464,14 +518,14 @@ export async function disputeBooking(req: Request, res: Response): Promise<void>
 export async function updateBooking(req: Request, res: Response): Promise<void> {
   const actor = bookingActor(req);
   if (!actor) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
   const result = await bookingService.updateBooking(req.params.id, req.body, actor);
 
   if (!result.success) {
-    res.status(bookingErrorStatus(result)).json(bookingErrorBody(result));
+    sendBookingError(req, res, result, bookingErrorStatus(result));
     return;
   }
 
@@ -486,14 +540,14 @@ export async function updateBooking(req: Request, res: Response): Promise<void> 
 export async function deleteBooking(req: Request, res: Response): Promise<void> {
   const actor = bookingActor(req);
   if (!actor) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
   const result = await bookingService.deleteBooking(req.params.id, actor);
 
   if (!result.success) {
-    res.status(result.statusCode ?? 400).json({ error: result.error });
+    sendBookingError(req, res, result, result.statusCode ?? 400);
     return;
   }
 
@@ -511,14 +565,18 @@ export async function getBookingCalendar(req: Request, res: Response): Promise<v
 
   const bookingResult = await bookingService.getBookingById(req.params.id);
   if (!bookingResult.success || !bookingResult.data) {
-    res.status(404).json({ error: 'Booking not found' });
+    sendError(req, res, { status: 404, code: ErrorCode.BOOKING_NOT_FOUND, message: 'Booking not found' });
     return;
   }
 
   const booking = bookingResult.data;
 
   if (!booking.check_in || !booking.check_out) {
-    res.status(422).json({ error: 'Booking is missing date information' });
+    sendError(req, res, {
+      status: 422,
+      code: ErrorCode.VALIDATION_ERROR,
+      message: 'Booking is missing date information',
+    });
     return;
   }
 
@@ -545,7 +603,7 @@ export async function getBookingCalendar(req: Request, res: Response): Promise<v
   const isTenant = authUser?.id === booking.tenant_id;
   const isHost = !!hostOwnerId && authUser?.id === hostOwnerId;
   if (!isTenant && !isHost) {
-    res.status(403).json({ error: 'Forbidden' });
+    sendError(req, res, { status: 403, code: ErrorCode.FORBIDDEN, message: 'Forbidden' });
     return;
   }
 
@@ -587,13 +645,17 @@ export async function getBookingCalendar(req: Request, res: Response): Promise<v
 export async function getCalendarFeedToken(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string } }).user;
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
   const result = await getOrCreateToken(authUser.id);
   if (!result.success) {
-    res.status(500).json({ error: 'Failed to generate calendar feed token' });
+    sendError(req, res, {
+      status: 500,
+      code: ErrorCode.INTERNAL_ERROR,
+      message: 'Failed to generate calendar feed token',
+    });
     return;
   }
 
@@ -613,13 +675,17 @@ export async function getCalendarFeedToken(req: Request, res: Response): Promise
 export async function rotateCalendarFeedToken(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string } }).user;
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
   const result = await rotateCalendarToken(authUser.id);
   if (!result.success) {
-    res.status(500).json({ error: 'Failed to rotate calendar feed token' });
+    sendError(req, res, {
+      status: 500,
+      code: ErrorCode.INTERNAL_ERROR,
+      message: 'Failed to rotate calendar feed token',
+    });
     return;
   }
 
@@ -639,19 +705,28 @@ export async function rotateCalendarFeedToken(req: Request, res: Response): Prom
 export async function revokeCalendarFeedToken(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string } }).user;
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
   const { token } = req.body as { token?: string };
   if (!token || typeof token !== 'string') {
-    res.status(400).json({ error: 'token is required' });
+    sendError(req, res, {
+      status: 400,
+      code: ErrorCode.VALIDATION_ERROR,
+      message: 'token is required',
+      details: [{ field: 'token', message: 'token is required' }],
+    });
     return;
   }
 
   const result = await revokeCalendarToken(token, authUser.id);
   if (!result.success) {
-    res.status(500).json({ error: 'Failed to revoke calendar feed token' });
+    sendError(req, res, {
+      status: 500,
+      code: ErrorCode.INTERNAL_ERROR,
+      message: 'Failed to revoke calendar feed token',
+    });
     return;
   }
 
@@ -676,7 +751,11 @@ export async function getCalendarFeed(req: Request, res: Response): Promise<void
 
   const validation = await validateCalendarToken(cleanToken);
   if (!validation.success || !validation.data) {
-    res.status(403).json({ error: 'Invalid or revoked calendar feed token' });
+    sendError(req, res, {
+      status: 403,
+      code: ErrorCode.FORBIDDEN,
+      message: 'Invalid or revoked calendar feed token',
+    });
     return;
   }
 
@@ -755,13 +834,13 @@ export async function getBookingReceipt(req: Request, res: Response): Promise<vo
   const authUser = (req as Request & { user?: { id: string } }).user;
 
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
   const bookingResult = await bookingService.getBookingById(req.params.id);
   if (!bookingResult.success || !bookingResult.data) {
-    res.status(404).json({ error: 'Booking not found' });
+    sendError(req, res, { status: 404, code: ErrorCode.BOOKING_NOT_FOUND, message: 'Booking not found' });
     return;
   }
 
@@ -781,20 +860,32 @@ export async function getBookingReceipt(req: Request, res: Response): Promise<vo
   const isHost = !!hostOwnerId && authUser.id === hostOwnerId;
 
   if (!isTenant && !isHost) {
-    res.status(403).json({ error: 'Forbidden: only the tenant or host may download this receipt' });
+    sendError(req, res, {
+      status: 403,
+      code: ErrorCode.FORBIDDEN,
+      message: 'Forbidden: only the tenant or host may download this receipt',
+    });
     return;
   }
 
   // Only allow receipts for completed/confirmed bookings
   const receiptableStatuses = ['Confirmed', 'Completed', 'confirmed', 'completed'];
   if (!booking.status || !receiptableStatuses.includes(booking.status)) {
-    res.status(422).json({ error: 'Receipt is only available for confirmed or completed bookings' });
+    sendError(req, res, {
+      status: 422,
+      code: ErrorCode.VALIDATION_ERROR,
+      message: 'Receipt is only available for confirmed or completed bookings',
+    });
     return;
   }
 
   const receiptResult = await fetchReceiptData(req.params.id);
   if (!receiptResult.success || !receiptResult.data) {
-    res.status(500).json({ error: receiptResult.error ?? 'Failed to fetch receipt data' });
+    sendError(req, res, {
+      status: 500,
+      code: ErrorCode.INTERNAL_ERROR,
+      message: 'Failed to fetch receipt data',
+    });
     return;
   }
 
@@ -805,7 +896,11 @@ export async function getBookingReceipt(req: Request, res: Response): Promise<vo
       break;
     } catch {
       if (attempt === 2) {
-        res.status(500).json({ error: 'Failed to generate PDF receipt' });
+        sendError(req, res, {
+          status: 500,
+          code: ErrorCode.INTERNAL_ERROR,
+          message: 'Failed to generate PDF receipt',
+        });
         return;
       }
     }
@@ -828,7 +923,7 @@ export async function raiseDispute(req: Request, res: Response): Promise<void> {
   const userId = (req as Request & { user?: { id: string } }).user?.id;
 
   if (!userId) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
@@ -837,7 +932,7 @@ export async function raiseDispute(req: Request, res: Response): Promise<void> {
   const result = await bookingService.raiseDispute(req.params.id, userId, reason, details);
 
   if (!result.success) {
-    res.status(400).json({ error: result.error });
+    sendBookingError(req, res, result, 400);
     return;
   }
 
@@ -853,7 +948,7 @@ export async function resolveDispute(req: Request, res: Response): Promise<void>
   const authUser = (req as Request & { user?: { id: string; role?: string } }).user;
 
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, { status: 401, code: ErrorCode.UNAUTHORIZED, message: 'Unauthorized' });
     return;
   }
 
@@ -872,7 +967,7 @@ export async function resolveDispute(req: Request, res: Response): Promise<void>
 
   if (!result.success) {
     const statusCode = result.statusCode ?? (result.error?.startsWith('Forbidden') ? 403 : 400);
-    res.status(statusCode).json({ error: result.error });
+    sendBookingError(req, res, result, statusCode);
     return;
   }
 

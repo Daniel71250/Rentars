@@ -29,6 +29,7 @@ import { computeZeroResultSuggestions, getPriceHistogram } from '@/services/prop
 import { supabase } from '@/config/supabase.js';
 import { redactExactCoordinates, resolveLocationTier, markExactLocation } from '@/utils/locationPrivacy.js';
 import type { AuthRequest } from '@/middleware/auth.middleware.js';
+import { sendError, sendValidationError, type FieldErrors } from '@/utils/apiError.js';
 
 // ─── Location-privacy helpers ─────────────────────────────────────────────────
 
@@ -83,11 +84,11 @@ export async function getProperties(req: Request, res: Response): Promise<void> 
     const parsedMaxPrice = max_price !== undefined ? Number(max_price) : undefined;
 
     if (parsedMinPrice !== undefined && (!Number.isFinite(parsedMinPrice) || parsedMinPrice < 0)) {
-      res.status(400).json({ error: 'min_price must be a non-negative number' });
+      sendValidationError(req, res, { min_price: ['min_price must be a non-negative number'] });
       return;
     }
     if (parsedMaxPrice !== undefined && (!Number.isFinite(parsedMaxPrice) || parsedMaxPrice < 0)) {
-      res.status(400).json({ error: 'max_price must be a non-negative number' });
+      sendValidationError(req, res, { max_price: ['max_price must be a non-negative number'] });
       return;
     }
     if (
@@ -95,7 +96,7 @@ export async function getProperties(req: Request, res: Response): Promise<void> 
       parsedMaxPrice !== undefined &&
       parsedMinPrice > parsedMaxPrice
     ) {
-      res.status(400).json({ error: 'min_price must be less than or equal to max_price' });
+      sendValidationError(req, res, { min_price: ['min_price must be less than or equal to max_price'] });
       return;
     }
 
@@ -113,7 +114,7 @@ export async function getProperties(req: Request, res: Response): Promise<void> 
     });
 
     if (!result.success) {
-      res.status(500).json({ error: result.error });
+      sendError(req, res, 500, 'INTERNAL_ERROR', 'Unable to search properties');
       return;
     }
 
@@ -123,7 +124,7 @@ export async function getProperties(req: Request, res: Response): Promise<void> 
 
   const result = await getAllProperties(pagination?.page ?? 1, pagination?.pageSize ?? 20);
   if (!result.success) {
-    res.status(500).json({ error: result.error });
+    sendError(req, res, 500, 'INTERNAL_ERROR', 'Unable to load properties');
     return;
   }
 
@@ -132,10 +133,10 @@ export async function getProperties(req: Request, res: Response): Promise<void> 
 
 // ─── Featured ─────────────────────────────────────────────────────────────────
 
-export async function getFeatured(_req: Request, res: Response): Promise<void> {
+export async function getFeatured(req: Request, res: Response): Promise<void> {
   const result = await getFeaturedProperties(FEATURED_CAP);
   if (!result.success) {
-    res.status(500).json({ error: result.error });
+    sendError(req, res, 500, 'INTERNAL_ERROR', 'Unable to load featured properties');
     return;
   }
   res.json(applyLocationPrivacyToList(result.data));
@@ -150,7 +151,7 @@ export async function getProperty(req: Request, res: Response): Promise<void> {
 
   const result = await getPropertyById(req.params.id);
   if (!result.success) {
-    res.status(404).json({ error: result.error });
+    sendError(req, res, 404, 'PROPERTY_NOT_FOUND', 'Property not found');
     return;
   }
 
@@ -175,13 +176,13 @@ export async function getPropertyBySlugHandler(req: Request, res: Response): Pro
   const { slug } = req.params;
 
   if (!slug) {
-    res.status(400).json({ error: 'Slug is required' });
+    sendValidationError(req, res, { slug: ['Slug is required'] });
     return;
   }
 
   const result = await getPropertyBySlug(slug);
   if (!result.success) {
-    res.status(404).json({ error: result.error });
+    sendError(req, res, 404, 'PROPERTY_NOT_FOUND', 'Property not found');
     return;
   }
 
@@ -193,12 +194,12 @@ export async function createPropertyHandler(req: AuthRequest, res: Response): Pr
   // The same rules the web form enforces at each step. A direct API call must not bypass them (#920).
   const parsed = propertySchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(422).json({ error: 'Validation failed', fields: zodFieldErrors(parsed.error) });
+    sendValidationError(req, res, zodFieldErrors(parsed.error));
     return;
   }
   const result = await createProperty({ ...req.body, ...parsed.data });
   if (!result.success) {
-    res.status(400).json({ error: result.error });
+    sendError(req, res, 400, 'PROPERTY_CREATE_FAILED', 'Unable to create property');
     return;
   }
   // Owner always gets exact coordinates on their own property
@@ -208,12 +209,12 @@ export async function createPropertyHandler(req: AuthRequest, res: Response): Pr
 export async function updatePropertyHandler(req: AuthRequest, res: Response): Promise<void> {
   const parsed = updatePropertySchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(422).json({ error: 'Validation failed', fields: zodFieldErrors(parsed.error) });
+    sendValidationError(req, res, zodFieldErrors(parsed.error));
     return;
   }
   const result = await updateProperty(req.params.id, { ...req.body, ...parsed.data }, req.userId);
   if (!result.success) {
-    res.status(400).json({ error: result.error });
+    sendError(req, res, 400, 'PROPERTY_UPDATE_FAILED', 'Unable to update property');
     return;
   }
   res.json(result.data);
@@ -229,7 +230,7 @@ export async function updatePropertyHandler(req: AuthRequest, res: Response): Pr
 export async function deletePropertyHandler(req: AuthRequest, res: Response): Promise<void> {
   const actorId = req.userId ?? req.user?.id;
   if (!actorId) {
-    res.status(401).json({ error: 'Authentication required' });
+    sendError(req, res, 401, 'AUTH_REQUIRED', 'Authentication required');
     return;
   }
 
@@ -238,10 +239,17 @@ export async function deletePropertyHandler(req: AuthRequest, res: Response): Pr
     role: req.user?.role,
   });
   if (!result.success) {
-    res.status(result.statusCode ?? 400).json({
-      error: result.error,
-      ...(result.code ? { code: result.code } : {}),
-    });
+    const status = result.statusCode ?? 400;
+    const code = result.code ?? (status === 404 ? 'PROPERTY_NOT_FOUND' : status === 403 ? 'FORBIDDEN' : 'PROPERTY_DELETE_FAILED');
+    const message =
+      status === 404
+        ? 'Property not found'
+        : status === 403
+          ? 'You do not have permission to delete this property'
+          : status === 409
+            ? 'Property cannot be deleted while it has active bookings'
+            : 'Unable to delete property';
+    sendError(req, res, status, code, message);
     return;
   }
   res.status(204).send();
@@ -279,7 +287,9 @@ export async function boundsSearchHandler(req: Request, res: Response): Promise<
     !Number.isFinite(parsedNorth) || !Number.isFinite(parsedSouth) ||
     !Number.isFinite(parsedEast)  || !Number.isFinite(parsedWest)
   ) {
-    res.status(400).json({ error: 'north, south, east, and west query params are required and must be numbers' });
+    sendValidationError(req, res, {
+      north: ['north, south, east, and west query params are required and must be numbers'],
+    });
     return;
   }
 
@@ -288,17 +298,17 @@ export async function boundsSearchHandler(req: Request, res: Response): Promise<
     parsedWest < -180 || parsedEast > 180 ||
     parsedWest >= parsedEast
   ) {
-    res.status(400).json({
-      error: 'Invalid viewport: latitude must be within [-90, 90], longitude within [-180, 180], and west must be less than east',
+    sendValidationError(req, res, {
+      bounds: ['Invalid viewport: latitude must be within [-90, 90], longitude within [-180, 180], and west must be less than east'],
     });
     return;
   }
   if (parsedSouth >= parsedNorth) {
-    res.status(400).json({ error: 'south must be less than north' });
+    sendValidationError(req, res, { south: ['south must be less than north'] });
     return;
   }
   if ((parsedNorth - parsedSouth) * (parsedEast - parsedWest) > MAX_VIEWPORT_AREA_SQ_DEG) {
-    res.status(400).json({ error: 'Viewport is too large — zoom in before searching this area' });
+    sendValidationError(req, res, { bounds: ['Viewport is too large — zoom in before searching this area'] });
     return;
   }
 
@@ -318,7 +328,7 @@ export async function boundsSearchHandler(req: Request, res: Response): Promise<
     : undefined;
   const VALID_TYPES = ['Apartment','House','Villa','Condo','Studio','Room','Townhouse','Cabin','Loft','Boat'];
   if (property_types?.some((t) => !VALID_TYPES.includes(t))) {
-    res.status(400).json({ error: 'Invalid property_types in viewport search' });
+    sendValidationError(req, res, { property_types: ['Invalid property_types in viewport search'] });
     return;
   }
   const numericFilters: Record<string, number | undefined> = {};
@@ -327,7 +337,7 @@ export async function boundsSearchHandler(req: Request, res: Response): Promise<
     if (raw !== undefined) {
       const value = Number(raw);
       if (!Number.isFinite(value) || value < 0) {
-        res.status(400).json({ error: `${key} must be a non-negative number` });
+        sendValidationError(req, res, { [key]: [`${key} must be a non-negative number`] });
         return;
       }
       numericFilters[key] = value;
@@ -358,7 +368,7 @@ export async function boundsSearchHandler(req: Request, res: Response): Promise<
   const result = await advancedSearch(filters);
 
   if (!result.success || !result.data) {
-    res.status(500).json({ error: result.error ?? 'Search failed' });
+    sendError(req, res, 500, 'INTERNAL_ERROR', 'Unable to search properties');
     return;
   }
 
@@ -386,7 +396,9 @@ export async function advancedSearchHandler(req: Request, res: Response): Promis
   if (property_types) {
     const invalid = property_types.filter((t) => !VALID_TYPES.includes(t));
     if (invalid.length > 0) {
-      res.status(400).json({ error: `Invalid property_types: ${invalid.join(', ')}. Valid values: ${VALID_TYPES.join(', ')}` });
+      sendValidationError(req, res, {
+        property_types: [`Invalid property_types: ${invalid.join(', ')}. Valid values: ${VALID_TYPES.join(', ')}`],
+      });
       return;
     }
   }
@@ -394,7 +406,7 @@ export async function advancedSearchHandler(req: Request, res: Response): Promis
   // Validate min_bathrooms
   const min_bathrooms_raw = req.query.min_bathrooms ? Number(req.query.min_bathrooms) : undefined;
   if (min_bathrooms_raw !== undefined && (isNaN(min_bathrooms_raw) || min_bathrooms_raw < 0)) {
-    res.status(400).json({ error: 'min_bathrooms must be a non-negative number' });
+    sendValidationError(req, res, { min_bathrooms: ['min_bathrooms must be a non-negative number'] });
     return;
   }
 
@@ -406,10 +418,12 @@ export async function advancedSearchHandler(req: Request, res: Response): Promis
     guests_raw !== undefined &&
     (!Number.isInteger(guests_raw) || guests_raw < MIN_GUESTS || guests_raw > MAX_GUESTS)
   ) {
-    res.status(400).json({
-      error: `guests must be an integer between ${MIN_GUESTS} and ${MAX_GUESTS}`,
-      code: 'INVALID_GUEST_COUNT',
-    });
+    sendValidationError(
+      req,
+      res,
+      { guests: [`guests must be an integer between ${MIN_GUESTS} and ${MAX_GUESTS}`] },
+      'INVALID_GUEST_COUNT',
+    );
     return;
   }
 
@@ -444,13 +458,13 @@ export async function advancedSearchHandler(req: Request, res: Response): Promis
   const filterFingerprint = searchFilterFingerprint(filters as unknown as Record<string, unknown>);
   const cursorValidation = validateSearchCursor(cursorParam, filters.sortBy, filterFingerprint);
   if (!cursorValidation.ok) {
-    res.status(400).json({ error: cursorValidation.error });
+    sendValidationError(req, res, { cursor: [cursorValidation.error] }, 'INVALID_SEARCH_CURSOR');
     return;
   }
 
   const result = await advancedSearch(filters);
   if (!result.success) {
-    res.status(500).json({ error: result.error });
+    sendError(req, res, 500, 'INTERNAL_ERROR', 'Unable to search properties');
     return;
   }
 
@@ -492,16 +506,16 @@ export async function searchSuggestionsHandler(req: Request, res: Response): Pro
 
   const result = await getSearchSuggestions(prefix, limit);
   if (!result.success) {
-    res.status(500).json({ error: result.error });
+    sendError(req, res, 500, 'INTERNAL_ERROR', 'Unable to load search suggestions');
     return;
   }
   res.json(result.data);
 }
 
-export async function trendingSearchesHandler(_req: Request, res: Response): Promise<void> {
+export async function trendingSearchesHandler(req: Request, res: Response): Promise<void> {
   const result = await getTrendingSearches(10);
   if (!result.success) {
-    res.status(500).json({ error: result.error });
+    sendError(req, res, 500, 'INTERNAL_ERROR', 'Unable to load trending searches');
     return;
   }
   res.json(result.data);
@@ -516,7 +530,7 @@ export async function trendingSearchesHandler(_req: Request, res: Response): Pro
 export async function trackSuggestionAcceptedHandler(req: Request, res: Response): Promise<void> {
   const { suggestion_type, original_query } = req.body ?? {};
   if (!suggestion_type || typeof suggestion_type !== 'string') {
-    res.status(400).json({ error: 'suggestion_type is required' });
+    sendValidationError(req, res, { suggestion_type: ['suggestion_type is required'] });
     return;
   }
   const viewerId = (req as AuthRequest).userId;
@@ -531,7 +545,7 @@ export async function trackSuggestionAcceptedHandler(req: Request, res: Response
 export async function duplicatePropertyHandler(req: AuthRequest, res: Response): Promise<void> {
   const requesterId = req.userId;
   if (!requesterId) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, 401, 'AUTH_REQUIRED', 'Authentication required');
     return;
   }
 
@@ -544,7 +558,14 @@ export async function duplicatePropertyHandler(req: AuthRequest, res: Response):
       : result.error === 'Property not found'
         ? 404
         : 400;
-    res.status(status).json({ error: result.error });
+    const code = status === 403 ? 'FORBIDDEN' : status === 404 ? 'PROPERTY_NOT_FOUND' : 'PROPERTY_DUPLICATE_FAILED';
+    const message =
+      status === 403
+        ? 'You do not have permission to duplicate this property'
+        : status === 404
+          ? 'Property not found'
+          : 'Unable to duplicate property';
+    sendError(req, res, status, code, message);
     return;
   }
 
@@ -592,7 +613,7 @@ export async function recordViewHandler(req: Request, res: Response): Promise<vo
   });
 
   if (!result.success) {
-    res.status(500).json({ error: result.error });
+    sendError(req, res, 500, 'INTERNAL_ERROR', 'Unable to record property view');
     return;
   }
 
@@ -608,18 +629,18 @@ export async function recordViewHandler(req: Request, res: Response): Promise<vo
 export async function getViewStatsHandler(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string } }).user;
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, 401, 'AUTH_REQUIRED', 'Authentication required');
     return;
   }
 
   // Ownership check
   const propResult = await getPropertyById(req.params.id);
   if (!propResult.success || !propResult.data) {
-    res.status(404).json({ error: 'Property not found' });
+    sendError(req, res, 404, 'PROPERTY_NOT_FOUND', 'Property not found');
     return;
   }
   if (propResult.data.owner_id !== authUser.id) {
-    res.status(403).json({ error: 'Forbidden: only the property owner can view stats' });
+    sendError(req, res, 403, 'FORBIDDEN', 'Only the property owner can view stats');
     return;
   }
 
@@ -627,7 +648,7 @@ export async function getViewStatsHandler(req: Request, res: Response): Promise<
   const result = await getPropertyViewStats(req.params.id, days);
 
   if (!result.success) {
-    res.status(500).json({ error: result.error });
+    sendError(req, res, 500, 'INTERNAL_ERROR', 'Unable to load property view stats');
     return;
   }
 
@@ -643,8 +664,8 @@ export async function getViewStatsHandler(req: Request, res: Response): Promise<
 import { getOccupancyHeatmap } from '@/services/occupancy.service.js';
 import { MIN_GUESTS, MAX_GUESTS } from '@/validators/guestCount.js';
 
-function zodFieldErrors(error: ZodError): Record<string, string[]> {
-  const fields: Record<string, string[]> = {};
+function zodFieldErrors(error: ZodError): FieldErrors {
+  const fields: FieldErrors = {};
   for (const issue of error.issues) {
     const key = issue.path.join('.') || '_';
     (fields[key] ??= []).push(issue.message);
@@ -665,18 +686,18 @@ function zodFieldErrors(error: ZodError): Record<string, string[]> {
 export async function getOccupancyHeatmapHandler(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string } }).user;
   if (!authUser) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, 401, 'AUTH_REQUIRED', 'Authentication required');
     return;
   }
 
   // Ownership check
   const propResult = await getPropertyById(req.params.id);
   if (!propResult.success || !propResult.data) {
-    res.status(404).json({ error: 'Property not found' });
+    sendError(req, res, 404, 'PROPERTY_NOT_FOUND', 'Property not found');
     return;
   }
   if (propResult.data.owner_id !== authUser.id) {
-    res.status(403).json({ error: 'Forbidden: only the property owner can view occupancy data' });
+    sendError(req, res, 403, 'FORBIDDEN', 'Only the property owner can view occupancy data');
     return;
   }
 
@@ -694,8 +715,12 @@ export async function getOccupancyHeatmapHandler(req: Request, res: Response): P
   const result = await getOccupancyHeatmap(req.params.id, from, to);
 
   if (!result.success) {
-    const status = result.error?.includes('required') || result.error?.includes('Invalid') ? 422 : 500;
-    res.status(status).json({ error: result.error });
+    const isClientError = result.error?.includes('required') || result.error?.includes('Invalid');
+    if (isClientError) {
+      sendValidationError(req, res, { range: [result.error ?? 'Invalid date range'] }, 'INVALID_DATE_RANGE');
+      return;
+    }
+    sendError(req, res, 500, 'INTERNAL_ERROR', 'Unable to load occupancy data');
     return;
   }
 
@@ -707,13 +732,13 @@ export async function getOccupancyHeatmapHandler(req: Request, res: Response): P
 export async function createDraftHandler(req: AuthRequest, res: Response): Promise<void> {
   const userId = req.userId;
   if (!userId) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, 401, 'AUTH_REQUIRED', 'Authentication required');
     return;
   }
 
   const { title } = req.body;
   if (!title || typeof title !== 'string') {
-    res.status(400).json({ error: 'Title is required' });
+    sendValidationError(req, res, { title: ['Title is required'] });
     return;
   }
 
@@ -721,7 +746,7 @@ export async function createDraftHandler(req: AuthRequest, res: Response): Promi
   const result = await createDraftProperty(userId, title);
 
   if (!result.success) {
-    res.status(400).json({ error: result.error });
+    sendError(req, res, 400, 'DRAFT_CREATE_FAILED', 'Unable to create draft');
     return;
   }
 
@@ -731,7 +756,7 @@ export async function createDraftHandler(req: AuthRequest, res: Response): Promi
 export async function getHostDraftsHandler(req: AuthRequest, res: Response): Promise<void> {
   const userId = req.userId;
   if (!userId) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, 401, 'AUTH_REQUIRED', 'Authentication required');
     return;
   }
 
@@ -739,7 +764,7 @@ export async function getHostDraftsHandler(req: AuthRequest, res: Response): Pro
   const result = await getHostDrafts(userId);
 
   if (!result.success) {
-    res.status(500).json({ error: result.error });
+    sendError(req, res, 500, 'INTERNAL_ERROR', 'Unable to load drafts');
     return;
   }
 
@@ -754,7 +779,7 @@ export async function getHostDraftsHandler(req: AuthRequest, res: Response): Pro
 export async function publishDraftHandler(req: AuthRequest, res: Response): Promise<void> {
   const userId = req.userId;
   if (!userId) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, 401, 'AUTH_REQUIRED', 'Authentication required');
     return;
   }
 
@@ -762,7 +787,18 @@ export async function publishDraftHandler(req: AuthRequest, res: Response): Prom
   const result = await publishDraft(userId, req.params.id);
 
   if (!result.success) {
-    res.status(result.statusCode ?? 400).json({ error: result.error });
+    const status = result.statusCode ?? 400;
+    const code =
+      status === 404 ? 'PROPERTY_NOT_FOUND' : status === 403 ? 'FORBIDDEN' : status === 409 ? 'CONFLICT' : 'DRAFT_PUBLISH_FAILED';
+    const message =
+      status === 404
+        ? 'Property not found'
+        : status === 403
+          ? 'You do not have permission to publish this draft'
+          : status === 409
+            ? 'Draft cannot be published in its current state'
+            : 'Unable to publish draft';
+    sendError(req, res, status, code, message);
     return;
   }
 
@@ -777,7 +813,7 @@ export async function publishDraftHandler(req: AuthRequest, res: Response): Prom
 export async function getDraftHandler(req: AuthRequest, res: Response): Promise<void> {
   const userId = req.userId;
   if (!userId) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, 401, 'AUTH_REQUIRED', 'Authentication required');
     return;
   }
 
@@ -785,7 +821,15 @@ export async function getDraftHandler(req: AuthRequest, res: Response): Promise<
   const result = await getDraftProperty(userId, req.params.id as string);
 
   if (!result.success) {
-    res.status(result.statusCode ?? 400).json({ error: result.error });
+    const status = result.statusCode ?? 400;
+    const code = status === 404 ? 'PROPERTY_NOT_FOUND' : status === 403 ? 'FORBIDDEN' : 'DRAFT_FETCH_FAILED';
+    const message =
+      status === 404
+        ? 'Property not found'
+        : status === 403
+          ? 'You do not have permission to view this draft'
+          : 'Unable to load draft';
+    sendError(req, res, status, code, message);
     return;
   }
 
@@ -801,7 +845,7 @@ export async function getDraftHandler(req: AuthRequest, res: Response): Promise<
 export async function updateDraftHandler(req: AuthRequest, res: Response): Promise<void> {
   const userId = req.userId;
   if (!userId) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, 401, 'AUTH_REQUIRED', 'Authentication required');
     return;
   }
 
@@ -810,7 +854,7 @@ export async function updateDraftHandler(req: AuthRequest, res: Response): Promi
   };
 
   if (expected_updated_at !== undefined && typeof expected_updated_at !== 'string') {
-    res.status(400).json({ error: 'expected_updated_at must be an ISO timestamp string' });
+    sendValidationError(req, res, { expected_updated_at: ['expected_updated_at must be an ISO timestamp string'] });
     return;
   }
 
@@ -823,7 +867,22 @@ export async function updateDraftHandler(req: AuthRequest, res: Response): Promi
   );
 
   if (!result.success) {
-    res.status(result.statusCode ?? 400).json({ error: result.error, ...(result.conflict ? { current: result.data } : {}) });
+    const status = result.statusCode ?? 400;
+    const code = result.conflict
+      ? 'DRAFT_CONFLICT'
+      : status === 404
+        ? 'PROPERTY_NOT_FOUND'
+        : status === 403
+          ? 'FORBIDDEN'
+          : 'DRAFT_UPDATE_FAILED';
+    const message = result.conflict
+      ? 'Draft was modified by another request'
+      : status === 404
+        ? 'Property not found'
+        : status === 403
+          ? 'You do not have permission to update this draft'
+          : 'Unable to update draft';
+    sendError(req, res, status, code, message, result.conflict ? { details: { current: result.data } } : undefined);
     return;
   }
 
@@ -841,13 +900,13 @@ export async function updateDraftHandler(req: AuthRequest, res: Response): Promi
 export async function getPropertyVersionsHandler(req: AuthRequest, res: Response): Promise<void> {
   const viewerId = req.userId;
   if (!viewerId) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, 401, 'AUTH_REQUIRED', 'Authentication required');
     return;
   }
 
   const propertyResult = await getPropertyById(req.params.id);
   if (!propertyResult.success || !propertyResult.data) {
-    res.status(404).json({ error: propertyResult.error ?? 'Property not found' });
+    sendError(req, res, 404, 'PROPERTY_NOT_FOUND', 'Property not found');
     return;
   }
 
@@ -855,7 +914,7 @@ export async function getPropertyVersionsHandler(req: AuthRequest, res: Response
   const isAdmin = ['admin', 'moderator'].includes((req as AuthRequest & { user?: { role?: string } }).user?.role ?? '');
 
   if (!isOwner && !isAdmin) {
-    res.status(403).json({ error: 'Forbidden: only the property owner or an admin may view version history' });
+    sendError(req, res, 403, 'FORBIDDEN', 'Only the property owner or an admin may view version history');
     return;
   }
 
@@ -863,7 +922,7 @@ export async function getPropertyVersionsHandler(req: AuthRequest, res: Response
   const result = await getPropertyVersionHistory(req.params.id, limit);
 
   if (!result.success) {
-    res.status(500).json({ error: result.error });
+    sendError(req, res, 500, 'INTERNAL_ERROR', 'Unable to load version history');
     return;
   }
 
@@ -879,7 +938,7 @@ export async function getPropertyVersionsHandler(req: AuthRequest, res: Response
 export async function getPublishReadinessHandler(req: AuthRequest, res: Response): Promise<void> {
   const userId = req.userId;
   if (!userId) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(req, res, 401, 'AUTH_REQUIRED', 'Authentication required');
     return;
   }
 
