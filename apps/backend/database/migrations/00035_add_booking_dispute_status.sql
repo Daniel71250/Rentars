@@ -151,6 +151,3 @@ CREATE INDEX IF NOT EXISTS idx_refund_requests_booking_id ON refund_requests(boo
 CREATE INDEX IF NOT EXISTS idx_refund_requests_booking_status ON refund_requests(booking_id, status);
 CREATE INDEX IF NOT EXISTS idx_payments_booking_id ON payments(booking_id);
 CREATE INDEX IF NOT EXISTS idx_payments_booking_status ON payments(booking_id, status);
-</｜｜DSML｜｜ parameter>
-</｜｜DSML｜｜ invoke>
-</｜｜DSML｜｜ calls>
