@@ -139,9 +139,8 @@ const USER_MIN_INTERVAL_MS = 1_000;
 const REPORT_REASONS = new Set([
   'spam',
   'harassment',
-  'unsafe_link',
-  'external_payment',
-  'prohibited_content',
+  'unsafe_payment_solicitation',
+  'fraud',
   'other',
 ]);
 
@@ -584,6 +583,20 @@ export async function reportMessage(
     return { success: false, error: 'Message not found' };
   }
 
+  const { data: users } = await supabase
+    .from('users')
+    .select('id, deleted_at')
+    .in('id', [msg.sender_id, msg.recipient_id, reporterId]);
+  const userRows = (users ?? []) as Array<{ id: string; deleted_at: string | null }>;
+  if (
+    userRows.some((user) => user.deleted_at) ||
+    [msg.sender_id, msg.recipient_id, reporterId].some(
+      (id) => !userRows.find((user) => user.id === id),
+    )
+  ) {
+    return { success: false, error: 'Message not found' };
+  }
+
   const cleanDetails = details
     ? sanitizeResponse(details, 1_000)
     : null;
@@ -596,7 +609,7 @@ export async function reportMessage(
       target_type: 'message',
       target_id: messageId,
       reason,
-      details: cleanDetails,
+      detail: cleanDetails,
       status: 'open',
     })
     .select('id')
@@ -663,19 +676,24 @@ export async function reportMessage(
  * recorded in the audit log. Non-reviewers receive a generic not-found error.
  */
 export async function getReportedMessageEvidence(
-  reportId: string,
   reviewerId: string,
+  reportId: string,
 ): Promise<ServiceResponse<MessageReportEvidence>> {
   const { data: reviewer, error: reviewerError } = await supabase
     .from('users')
-    .select('id, role')
+    .select('id, role, deleted_at')
     .eq('id', reviewerId)
     .maybeSingle();
 
   if (reviewerError) return { success: false, error: reviewerError.message };
 
-  const role = (reviewer as { role?: string } | null)?.role;
-  if (!reviewer || !role || !REVIEWER_ROLES.has(role)) {
+  const role = (reviewer as { role?: string; deleted_at?: string | null } | null)?.role;
+  if (
+    !reviewer ||
+    (reviewer as { deleted_at?: string | null }).deleted_at ||
+    !role ||
+    !REVIEWER_ROLES.has(role)
+  ) {
     return { success: false, error: 'Report not found' };
   }
 

@@ -26,7 +26,7 @@ import {
 import {
   getRefundStatusForBooking,
   getRefundableBalance,
-  requestRefund,
+  requestRefund as requestRefundService,
 } from '@/services/refund.service.js';
 import {
   getReceiptEligibility,
@@ -928,10 +928,18 @@ async function resolveBookingParticipant(
  * Visible to the booking tenant, the booking host, and admins.
  */
 export async function getRefundStatus(req: AuthRequest, res: Response): Promise<void> {
-  const bookingId = req.params.bookingId;
+  let bookingId = req.params.bookingId ?? req.params.id;
   if (typeof bookingId !== 'string' || !bookingId.trim()) {
     res.status(400).json({ error: { code: 'INVALID_BOOKING_ID', message: 'Booking ID is required' } });
     return;
+  }
+  if (req.params.id && !req.params.bookingId) {
+    const { data: payment } = await supabase
+      .from('payments')
+      .select('booking_id')
+      .eq('id', req.params.id)
+      .maybeSingle();
+    if (payment?.booking_id) bookingId = String(payment.booking_id);
   }
 
   const ctx = resolveCorrelation(req, bookingId);
@@ -996,11 +1004,19 @@ const refundRequestSchema = z.object({
  * or the remaining refundable balance, so repeating the request cannot
  * over-refund.
  */
-export async function createRefundRequest(req: AuthRequest, res: Response): Promise<void> {
-  const bookingId = req.params.bookingId;
+export async function requestRefund(req: AuthRequest, res: Response): Promise<void> {
+  let bookingId = req.params.bookingId ?? req.params.id;
   if (typeof bookingId !== 'string' || !bookingId.trim()) {
     res.status(400).json({ error: { code: 'INVALID_BOOKING_ID', message: 'Booking ID is required' } });
     return;
+  }
+  if (req.params.id && !req.params.bookingId) {
+    const { data: payment } = await supabase
+      .from('payments')
+      .select('booking_id')
+      .eq('id', req.params.id)
+      .maybeSingle();
+    if (payment?.booking_id) bookingId = String(payment.booking_id);
   }
 
   const parsed = refundRequestSchema.safeParse(req.body ?? {});
@@ -1024,7 +1040,7 @@ export async function createRefundRequest(req: AuthRequest, res: Response): Prom
   }
 
   try {
-    const result = await requestRefund({
+    const result = await requestRefundService({
       bookingId,
       requestedBy: req.userId!,
       reason: parsed.data.reason,

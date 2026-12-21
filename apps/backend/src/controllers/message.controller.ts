@@ -1,10 +1,12 @@
 import type { Response } from 'express';
 import type { AuthRequest } from '../middleware/auth.middleware.js';
-import { sendMessage, getConversation, markMessageRead } from '../services/message.service.js';
 import {
+  sendMessage,
+  getConversation,
+  markMessageRead,
   reportMessage,
   getReportedMessageEvidence,
-} from '../services/message-report.service.js';
+} from '../services/message.service.js';
 
 const NOT_FOUND_ERROR = 'Conversation not found';
 

@@ -6,11 +6,29 @@ const NOTIFICATION_LABELS: Record<string, string> = {
   booking_created: 'New booking created',
   booking_confirmed: 'Booking confirmed',
   booking_cancelled: 'Booking cancelled',
+  booking_completed: 'Booking completed',
+  booking_expired: 'Booking expired',
+  booking_modification_requested: 'Booking modification requested',
+  booking_modification_accepted: 'Booking modification accepted',
+  booking_modification_declined: 'Booking modification declined',
   payment_received: 'Payment received',
   booking_reminder: 'Booking reminders',
   review_requested: 'Review requests',
   system_alert: 'System alerts',
 };
+
+const REQUIRED_NOTIFICATION_TYPES = new Set([
+  'booking_created',
+  'booking_confirmed',
+  'booking_cancelled',
+  'booking_completed',
+  'booking_expired',
+  'booking_modification_requested',
+  'booking_modification_accepted',
+  'booking_modification_declined',
+  'payment_received',
+  'system_alert',
+]);
 
 export default function NotificationPreferences() {
   const {
@@ -75,8 +93,17 @@ export default function NotificationPreferences() {
             <Toggle
               key={type}
               label={label}
-              checked={preferences.notification_types[type] !== false}
+              description={
+                REQUIRED_NOTIFICATION_TYPES.has(type)
+                  ? 'Required transactional notice'
+                  : undefined
+              }
+              checked={
+                REQUIRED_NOTIFICATION_TYPES.has(type) ||
+                preferences.notification_types[type] !== false
+              }
               onChange={() => handleTypeToggle(type)}
+              disabled={REQUIRED_NOTIFICATION_TYPES.has(type)}
             />
           ))}
         </div>
@@ -90,9 +117,10 @@ interface ToggleProps {
   description?: string;
   checked: boolean;
   onChange: () => void;
+  disabled?: boolean;
 }
 
-function Toggle({ label, description, checked, onChange }: ToggleProps) {
+function Toggle({ label, description, checked, onChange, disabled }: ToggleProps) {
   const id = `toggle-${label.replace(/\s+/g, '-').toLowerCase()}`;
   return (
     <div className="flex items-start justify-between gap-4">
@@ -110,10 +138,11 @@ function Toggle({ label, description, checked, onChange }: ToggleProps) {
         type="button"
         role="switch"
         aria-checked={checked}
-        onClick={onChange}
+        onClick={disabled ? undefined : onChange}
+        disabled={disabled}
         className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors ${
           checked ? 'bg-blue-600' : 'bg-gray-200 dark:bg-gray-700'
-        }`}
+        } ${disabled ? 'cursor-not-allowed opacity-60' : ''}`}
       >
         <span className="sr-only">{label}</span>
         <span

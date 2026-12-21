@@ -24,6 +24,7 @@ import policyRoutes from './policy.routes.js';
 import privacyRoutes from './privacy.routes.js';
 import supportRoutes from './support.routes.js';
 import stellarRoutes from './stellar.routes.js';
+import messageRoutes from './message.routes.js';
 
 const router = Router();
 
@@ -70,6 +71,7 @@ apiV1.use('/policy', policyRoutes);
 apiV1.use('/privacy', privacyRoutes);
 apiV1.use('/support/cases', supportRoutes);
 apiV1.use('/stellar', stellarRoutes);
+apiV1.use('/messages', messageRoutes);
 apiV1.use(readinessRoutes);
 
 router.use('/api/v1', apiV1);
