@@ -3,6 +3,7 @@ import type { AuthRequest } from '../middleware/auth.middleware.js';
 import {
   deleteAllNotifications,
   deleteNotification,
+  deleteNotifications,
   getNotificationById,
   getNotifications,
   getNotificationsCursor,
@@ -215,13 +216,16 @@ export async function listNotifications(req: AuthRequest, res: Response): Promis
   // Attach a server-authoritative unread count so the bell badge and the
   // dashboard page always agree with the database after any mutation.
   const unreadResult = await getUnreadCount(userId);
-  const unread = unreadResult.success ? unreadResult.data : null;
+  if (!unreadResult.success) {
+    res.status(500).json({ error: unreadResult.error });
+    return;
+  }
 
   const data = result.data as Record<string, unknown>;
-  const items = Array.isArray(data.notifications) ? data.notifications : [];
+  const items = Array.isArray(data.data) ? data.data : [];
   res.json({
     ...data,
-    unread,
+    unread_count: unreadResult.data,
     empty: items.length === 0,
     ...(items.length === 0 && {
       message: 'No notifications match the current filters.',
@@ -281,13 +285,16 @@ export async function listNotificationsCursorHandler(req: AuthRequest, res: Resp
   }
 
   const unreadResult = await getUnreadCount(userId);
-  const unread = unreadResult.success ? unreadResult.data : null;
+  if (!unreadResult.success) {
+    res.status(500).json({ error: unreadResult.error });
+    return;
+  }
 
   const data = result.data as Record<string, unknown>;
-  const items = Array.isArray(data.notifications) ? data.notifications : [];
+  const items = Array.isArray(data.data) ? data.data : [];
   res.json({
     ...data,
-    unread,
+    unread_count: unreadResult.data,
     empty: items.length === 0,
     ...(items.length === 0 && {
       message: 'No notifications match the current filters.',
@@ -306,7 +313,16 @@ export async function unreadCountHandler(req: AuthRequest, res: Response): Promi
     return;
   }
 
-  const result = await getUnreadCount(userId);
+  const categoryFilter = parseCategoryFilter(req.query.category);
+  if (!categoryFilter.ok) {
+    res.status(400).json({
+      error: 'Invalid category filter',
+      validCategories: VALID_NOTIFICATION_CATEGORIES,
+    });
+    return;
+  }
+
+  const result = await getUnreadCount(userId, categoryFilter.category);
   if (!result.success) {
     res.status(400).json({ error: result.error });
     return;
@@ -326,6 +342,7 @@ export async function unreadCountHandler(req: AuthRequest, res: Response): Promi
 
   res.json({
     unread,
+    unread_count: unread,
     ...(messageUnread !== undefined ? { message_unread: messageUnread } : {}),
   });
 }
@@ -369,13 +386,16 @@ export async function bulkReadNotifications(req: AuthRequest, res: Response): Pr
 
   // Return the server-authoritative unread count after the update.
   const unreadResult = await getUnreadCount(userId);
-  const unread = unreadResult.success ? unreadResult.data : null;
+  if (!unreadResult.success) {
+    res.status(500).json({ error: unreadResult.error });
+    return;
+  }
 
   const data = result.data as Record<string, unknown>;
   res.json({
     ...data,
     requested: uniqueIds.length,
-    unread,
+    unread_count: unreadResult.data,
   });
 }
 
@@ -561,7 +581,34 @@ export async function removeNotification(req: AuthRequest, res: Response): Promi
     res.status(400).json({ error: result.error });
     return;
   }
+  if (!result.data) {
+    res.status(404).json({ error: 'Notification not found or retained' });
+    return;
+  }
   res.status(204).send();
+}
+
+export async function bulkDeleteNotifications(req: AuthRequest, res: Response): Promise<void> {
+  const userId = req.userId;
+  if (!userId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const { notificationIds } = req.body as { notificationIds: string[] };
+  const result = await deleteNotifications(userId, Array.from(new Set(notificationIds)));
+  if (!result.success) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+
+  const unreadResult = await getUnreadCount(userId);
+  if (!unreadResult.success) {
+    res.status(500).json({ error: unreadResult.error });
+    return;
+  }
+
+  res.json({ ...result.data, unread_count: unreadResult.data });
 }
 
 export async function clearAllNotifications(req: AuthRequest, res: Response): Promise<void> {

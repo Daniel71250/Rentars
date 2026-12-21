@@ -1,8 +1,12 @@
 'use client';
 
 import NotificationPreferences from '@/components/shared/NotificationPreferences';
-import { type AppNotification, useNotifications } from '@/hooks/useNotifications';
-import { Bell, CheckCheck, ChevronLeft, ChevronRight, RefreshCw, Settings, Trash2 } from 'lucide-react';
+import {
+  type AppNotification,
+  type NotificationCategory,
+  useNotifications,
+} from '@/hooks/useNotifications';
+import { Bell, CheckCheck, ChevronRight, RefreshCw, Settings, Trash2 } from 'lucide-react';
 import Link from 'next/link';
 import { useEffect, useMemo, useState } from 'react';
 
@@ -11,6 +15,7 @@ const TYPE_LABELS: Record<string, string> = {
   booking_confirmed: 'Booking Confirmed',
   booking_cancelled: 'Booking Cancelled',
   payment_received: 'Payment Received',
+  payment_failed: 'Payment Failed',
   booking_reminder: 'Booking Reminder',
   review_requested: 'Review Requested',
   review_submitted: 'New Review',
@@ -20,59 +25,52 @@ const TYPE_LABELS: Record<string, string> = {
   system_alert: 'System Alert',
 };
 
-type FilterType = 'all' | 'unread' | 'booking' | 'payment' | 'dispute' | 'review' | 'system';
+type FilterType = 'all' | 'unread' | NotificationCategory;
 
 const FILTERS: { value: FilterType; label: string }[] = [
   { value: 'all', label: 'All' },
   { value: 'unread', label: 'Unread' },
   { value: 'booking', label: 'Booking' },
   { value: 'payment', label: 'Payment' },
+  { value: 'account', label: 'Account' },
   { value: 'dispute', label: 'Dispute' },
   { value: 'review', label: 'Review' },
+  { value: 'message', label: 'Message' },
+  { value: 'moderation', label: 'Moderation' },
+  { value: 'social', label: 'Social' },
   { value: 'system', label: 'System' },
 ];
 
-const CATEGORY_TYPES: Record<Exclude<FilterType, 'all' | 'unread'>, string[]> = {
-  booking: ['booking_created', 'booking_confirmed', 'booking_cancelled', 'booking_reminder'],
-  payment: ['payment_received'],
-  dispute: ['dispute_initiated'],
-  review: ['review_requested', 'review_submitted', 'host_response'],
-  system: ['new_property', 'system_alert'],
-};
-
-const PAGE_SIZE = 10;
-
 export default function NotificationsPage() {
+  const [filter, setFilter] = useState<FilterType>('all');
+  const category = filter !== 'all' && filter !== 'unread' ? filter : undefined;
   const {
     notifications,
     isLoading,
     error,
+    actionError,
     unreadCount,
     markRead,
+    markNotificationsRead,
     markAllRead,
     removeNotification,
+    removeNotifications,
+    hasMore,
+    isLoadingMore,
+    loadMore,
     refetch,
-  } = useNotifications();
-  const [filter, setFilter] = useState<FilterType>('all');
-  const [page, setPage] = useState(1);
+  } = useNotifications(undefined, 20, {
+    category,
+    unreadOnly: filter === 'unread',
+  });
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [showSettings, setShowSettings] = useState(false);
 
   useEffect(() => {
-    setPage(1);
     setSelectedIds(new Set());
   }, [filter]);
 
-  const filtered = useMemo(() => {
-    if (filter === 'all') return notifications;
-    if (filter === 'unread') return notifications.filter((n) => !n.read);
-    const types = CATEGORY_TYPES[filter];
-    return notifications.filter((n) => types.includes(n.type));
-  }, [notifications, filter]);
-
-  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-  const currentPage = Math.min(page, totalPages);
-  const displayed = filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+  const displayed = notifications;
 
   const selectableIds = useMemo(
     () => displayed.filter((n) => !n.read).map((n) => n.id),
@@ -104,14 +102,12 @@ export default function NotificationsPage() {
 
   const bulkMarkRead = async () => {
     const ids = Array.from(selectedIds);
-    await Promise.all(ids.map((id) => markRead(id)));
-    setSelectedIds(new Set());
+    if (await markNotificationsRead(ids)) setSelectedIds(new Set());
   };
 
   const bulkRemove = async () => {
     const ids = Array.from(selectedIds);
-    await Promise.all(ids.map((id) => removeNotification(id)));
-    setSelectedIds(new Set());
+    if (await removeNotifications(ids)) setSelectedIds(new Set());
   };
 
   const hasError = Boolean(error) && !isLoading;
@@ -210,6 +206,12 @@ export default function NotificationsPage() {
         </div>
       )}
 
+      {actionError && (
+        <p role="alert" className="mb-4 text-sm text-red-600 dark:text-red-400">
+          {actionError}
+        </p>
+      )}
+
       <div className="space-y-2" aria-live="polite" aria-busy={isLoading}>
         <p className="sr-only">
           {isLoading
@@ -239,7 +241,7 @@ export default function NotificationsPage() {
               We couldn&apos;t load your notifications
             </p>
             <p className="text-sm mt-1">
-              {error instanceof Error ? error.message : 'Something went wrong. Please try again.'}
+              {error}
             </p>
             <button
               type="button"
@@ -256,12 +258,18 @@ export default function NotificationsPage() {
           <div className="text-center py-16 text-gray-500 dark:text-gray-400">
             <Bell size={40} className="mx-auto mb-3 opacity-30" />
             <p className="font-medium">
-              {filter === 'unread' ? 'No unread notifications' : 'No notifications yet'}
+              {filter === 'unread'
+                ? 'No unread notifications'
+                : filter === 'all'
+                  ? 'No notifications yet'
+                  : `No ${filter} notifications`}
             </p>
             <p className="text-sm mt-1">
               {filter === 'unread'
                 ? 'All caught up! Switch to All to see your notification history.'
-                : "You're all set. New activity will appear here."}
+                : filter === 'all'
+                  ? 'New activity will appear here.'
+                  : 'Try another category or check back when there is new activity.'}
             </p>
             {filter === 'unread' && (
               <button
@@ -302,28 +310,16 @@ export default function NotificationsPage() {
             />
           ))}
 
-        {!isLoading && !hasError && filtered.length > PAGE_SIZE && (
+        {!isLoading && !hasError && hasMore && (
           <div className="flex items-center justify-between pt-4">
             <button
               type="button"
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-              disabled={currentPage <= 1}
-              className="flex items-center gap-1 text-sm text-gray-600 dark:text-gray-300 disabled:opacity-40"
+              onClick={loadMore}
+              disabled={isLoadingMore}
+              className="mx-auto flex items-center gap-2 text-sm text-blue-600 dark:text-blue-400 disabled:opacity-40"
             >
-              <ChevronLeft size={16} />
-              Previous
-            </button>
-            <span className="text-sm text-gray-500 dark:text-gray-400">
-              Page {currentPage} of {totalPages}
-            </span>
-            <button
-              type="button"
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              disabled={currentPage >= totalPages}
-              className="flex items-center gap-1 text-sm text-gray-600 dark:text-gray-300 disabled:opacity-40"
-            >
-              Next
-              <ChevronRight size={16} />
+              {isLoadingMore ? 'Loading…' : 'Load more notifications'}
+              {!isLoadingMore && <ChevronRight size={16} />}
             </button>
           </div>
         )}
@@ -384,14 +380,20 @@ function NotificationItem({
           <p className="text-xs text-gray-400 mt-1">{new Date(n.created_at).toLocaleString()}</p>
         </button>
       </div>
-      <button
-        type="button"
-        onClick={() => onRemove(n.id)}
-        className="shrink-0 p-1 text-gray-400 hover:text-red-500 transition rounded"
-        aria-label="Remove notification"
-      >
-        <Trash2 size={16} />
-      </button>
+      {n.category === 'payment' || n.category === 'dispute' ? (
+        <span className="shrink-0 text-xs text-gray-400" title="Retained for financial and dispute records">
+          Retained
+        </span>
+      ) : (
+        <button
+          type="button"
+          onClick={() => onRemove(n.id)}
+          className="shrink-0 p-1 text-gray-400 hover:text-red-500 transition rounded"
+          aria-label="Remove notification"
+        >
+          <Trash2 size={16} />
+        </button>
+      )}
     </div>
   );
 }

@@ -323,6 +323,18 @@ export const paymentFailuresTotal = createCounter(
   'Total number of payment failures, labelled by failure reason.',
 );
 
+/** Exchange-rate provider failures, labelled by classified provider error. */
+export const exchangeRateProviderFailuresTotal = createCounter(
+  'exchange_rate_provider_failures_total',
+  'Total exchange-rate provider failures, labelled by classified error kind.',
+);
+
+/** Exchange-rate snapshots observed, labelled by freshness classification. */
+export const exchangeRateSnapshotsTotal = createCounter(
+  'exchange_rate_snapshots_total',
+  'Exchange-rate snapshots observed, labelled by freshness classification.',
+);
+
 // ── Wallet / blockchain domain ────────────────────────────────────────────────
 
 /**

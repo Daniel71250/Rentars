@@ -22,7 +22,17 @@ interface NotificationDropdownProps {
 }
 
 export default function NotificationDropdown({ userId, onClose }: NotificationDropdownProps) {
-  const { notifications, markRead, markAllRead } = useNotifications(userId);
+  const {
+    notifications,
+    isLoading,
+    isLoadingMore,
+    hasMore,
+    error,
+    actionError,
+    markRead,
+    markAllRead,
+    loadMore,
+  } = useNotifications(userId);
 
   return (
     <div className="absolute right-0 mt-2 w-80 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-xl shadow-lg z-50">
@@ -34,10 +44,23 @@ export default function NotificationDropdown({ userId, onClose }: NotificationDr
       </div>
 
       <ul className="max-h-80 overflow-y-auto divide-y divide-gray-100 dark:divide-gray-800">
-        {notifications.length === 0 && (
-          <li className="px-4 py-6 text-center text-sm text-gray-500">No notifications</li>
+        {isLoading && (
+          <li className="px-4 py-6 text-center text-sm text-gray-500">Loading notifications…</li>
         )}
-        {notifications.map((n) => (
+        {!isLoading && error && (
+          <li role="alert" className="px-4 py-6 text-center text-sm text-red-600">
+            {error}
+          </li>
+        )}
+        {!isLoading && !error && notifications.length === 0 && (
+          <li className="px-4 py-6 text-center text-sm text-gray-500">No notifications yet</li>
+        )}
+        {actionError && (
+          <li role="alert" className="px-4 py-3 text-center text-xs text-red-600">
+            {actionError}
+          </li>
+        )}
+        {!error && notifications.map((n) => (
           <li
             key={n.id}
             onClick={() => { markRead(n.id); onClose(); }}
@@ -51,6 +74,18 @@ export default function NotificationDropdown({ userId, onClose }: NotificationDr
             </p>
           </li>
         ))}
+        {!error && hasMore && (
+          <li className="px-4 py-3 text-center">
+            <button
+              type="button"
+              onClick={loadMore}
+              disabled={isLoadingMore}
+              className="text-xs text-blue-600 hover:underline disabled:opacity-50"
+            >
+              {isLoadingMore ? 'Loading…' : 'Load more'}
+            </button>
+          </li>
+        )}
       </ul>
     </div>
   );

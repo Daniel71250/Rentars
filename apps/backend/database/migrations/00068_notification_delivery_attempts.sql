@@ -14,10 +14,13 @@ BEGIN;
 
 CREATE TABLE IF NOT EXISTS notification_delivery_attempts (
     id                BIGSERIAL PRIMARY KEY,
-    notification_id   BIGINT NOT NULL,
-    user_id           BIGINT NOT NULL,
+    notification_id   UUID,
+    user_id           UUID NOT NULL,
+    notification_type VARCHAR(64),
+    payload           JSONB NOT NULL DEFAULT '{}'::jsonb,
     channel           VARCHAR(32) NOT NULL,
     deduplication_key VARCHAR(255) NOT NULL,
+    dedupe_key        VARCHAR(255),
     attempt_count     INTEGER NOT NULL DEFAULT 0,
     status            VARCHAR(16) NOT NULL DEFAULT 'queued',
     next_retry_at     TIMESTAMPTZ,
@@ -31,9 +34,9 @@ CREATE TABLE IF NOT EXISTS notification_delivery_attempts (
     CONSTRAINT notification_delivery_attempts_channel_check
         CHECK (channel IN ('email', 'push', 'in_app')),
     CONSTRAINT notification_delivery_attempts_status_check
-        CHECK (status IN ('queued', 'sending', 'sent', 'failed', 'dead_letter')),
+        CHECK (status IN ('queued', 'processing', 'sending', 'sent', 'failed', 'dead_letter')),
     CONSTRAINT notification_delivery_attempts_error_class_check
-        CHECK (error_class IS NULL OR error_class IN ('transient', 'permanent', 'ambiguous')),
+        CHECK (error_class IS NULL OR error_class IN ('transient', 'rate_limited', 'terminal', 'permanent', 'ambiguous')),
     CONSTRAINT notification_delivery_attempts_attempt_count_check
         CHECK (attempt_count >= 0),
     CONSTRAINT notification_delivery_attempts_dedup_key_check
@@ -44,8 +47,8 @@ CREATE TABLE IF NOT EXISTS notification_delivery_attempts (
 -- Only one active (non-terminal) attempt row may exist per key; terminal
 -- rows (sent / dead_letter) are excluded so history can be retained.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_notification_delivery_attempts_active
-    ON notification_delivery_attempts (notification_id, channel, deduplication_key)
-    WHERE status IN ('queued', 'sending', 'failed');
+    ON notification_delivery_attempts (channel, COALESCE(dedupe_key, deduplication_key))
+    WHERE status IN ('queued', 'processing', 'sending', 'failed');
 
 -- Worker claiming: find due work ordered by next retry time.
 CREATE INDEX IF NOT EXISTS idx_notification_delivery_attempts_claim

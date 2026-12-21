@@ -1,5 +1,6 @@
 import { getRpcHealth } from '@/blockchain/soroban.js';
 import { validateContractRegistry } from '@/blockchain/contractRegistry.js';
+import { trustlessWorkClient } from '@/blockchain/trustlessWork.js';
 import { pingRedis } from '@/config/redis.js';
 import { supabase } from '@/config/supabase.js';
 import { type Request, type Response, Router } from 'express';
@@ -30,20 +31,37 @@ export interface EscrowProviderHealth {
  * Resolve the escrow provider availability from the blockchain RPC probe and
  * the escrow circuit breaker state. Never throws.
  */
-export function getEscrowProviderHealth(blockchainStatus: HealthStatus): EscrowProviderHealth {
+export function getEscrowProviderHealth(
+  blockchainStatus: HealthStatus,
+  trustlessHealth?: { state: string; failures: number; openedAt?: number },
+): EscrowProviderHealth {
+  const breakerState = trustlessHealth?.state?.toLowerCase() ?? 'unknown';
+  const breakerUnavailable = breakerState === 'open';
+  const breakerDegraded = breakerState === 'half_open';
+
   const availability: ProviderAvailability =
-    blockchainStatus === 'not_configured'
+    blockchainStatus === 'not_configured' && !trustlessHealth
       ? 'not_configured'
-      : blockchainStatus === 'ok'
-        ? 'available'
-        : 'unavailable';
+      : blockchainStatus === 'error' || breakerUnavailable
+        ? 'unavailable'
+        : blockchainStatus === 'ok' || breakerState === 'closed'
+          ? breakerDegraded ? 'degraded' : 'available'
+          : breakerDegraded
+            ? 'degraded'
+            : 'unknown';
 
   return {
     provider: 'trustless_work',
     availability,
     circuitBreaker: {
-      state: 'unknown',
-      openedAt: null,
+      state:
+        breakerState === 'closed' || breakerState === 'open' || breakerState === 'half_open'
+          ? breakerState
+          : 'unknown',
+      openedAt:
+        typeof trustlessHealth?.openedAt === 'number'
+          ? new Date(trustlessHealth.openedAt).toISOString()
+          : null,
       retryAfterMs: null,
     },
     reconciliation: {
@@ -165,7 +183,7 @@ router.get('/health/ready', async (_req: Request, res: Response) => {
   const notReady = checks.database === 'error' ||
     (process.env.REDIS_URL && checks.redis === 'error');
 
-  const escrowProvider = getEscrowProviderHealth(checks.blockchain);
+  const escrowProvider = getEscrowProviderHealth(checks.blockchain, trustlessWorkClient.getProviderHealth());
 
   res.status(notReady ? 503 : 200).json({
     status: notReady ? 'not_ready' : 'ready',
@@ -210,13 +228,44 @@ router.get('/health/providers', async (_req: Request, res: Response) => {
     }
   }
 
+  let reconciliation = {
+    pendingDeferredOperations: 0,
+    oldestDeferredAt: null as string | null,
+    lastReconciledAt: null as string | null,
+    lastReconciliationError: null as string | null,
+  };
+  try {
+    const { data, error } = await supabase
+      .from('deferred_provider_operations')
+      .select('created_at, status, last_error')
+      .in('status', ['pending', 'in_progress']);
+    if (!error) {
+      const rows = data ?? [];
+      reconciliation.pendingDeferredOperations = rows.length;
+      reconciliation.oldestDeferredAt =
+        rows
+          .map((row: { created_at?: string }) => row.created_at)
+          .filter((value): value is string => Boolean(value))
+          .sort()[0] ?? null;
+      reconciliation.lastReconciliationError =
+        rows
+          .map((row: { last_error?: string }) => row.last_error)
+          .find((value): value is string => Boolean(value)) ?? null;
+    }
+  } catch {
+    // Health remains available even if reconciliation inventory is temporarily unavailable.
+  }
+
+  const escrow = getEscrowProviderHealth(blockchainStatus, trustlessWorkClient.getProviderHealth());
+  escrow.reconciliation = reconciliation;
+
   res.status(200).json({
     status: 'ok',
     service: 'Rentars API 🚀',
     version: getServiceVersion(),
     timestamp: new Date().toISOString(),
     providers: {
-      escrow: getEscrowProviderHealth(blockchainStatus),
+      escrow,
     },
   });
 });

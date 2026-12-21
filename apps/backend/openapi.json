@@ -389,10 +389,15 @@
           "id": { "type": "string", "format": "uuid" },
           "user_id": { "type": "string", "format": "uuid" },
           "type": { "$ref": "#/components/schemas/NotificationType" },
+          "category": { "$ref": "#/components/schemas/NotificationCategory" },
           "data": { "type": "object" },
           "read": { "type": "boolean" },
           "created_at": { "type": "string", "format": "date-time" }
         }
+      },
+      "NotificationCategory": {
+        "type": "string",
+        "enum": ["booking", "payment", "review", "dispute", "message", "moderation", "social", "account", "system"]
       },
       "NotificationListResponse": {
         "type": "object",
@@ -403,7 +408,8 @@
             "items": { "$ref": "#/components/schemas/Notification" }
           },
           "unread_count": { "type": "integer", "minimum": 0 },
-          "cursor": { "type": ["string", "null"] }
+          "cursor": { "type": ["string", "null"] },
+          "nextCursor": { "type": ["string", "null"] }
         }
       },
       "UserProfile": {
@@ -993,12 +999,14 @@
     "/api/v1/notifications": {
       "get": {
         "summary": "List notifications",
-        "description": "Get paginated notifications for the authenticated user",
+        "description": "Get one offset-paginated page of notifications owned by the authenticated user. Filter by category and unread state.",
         "tags": ["Notifications"],
         "security": [{ "bearerAuth": [] }],
         "parameters": [
-          { "name": "cursor", "in": "query", "schema": { "type": "string" } },
-          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100 } }
+          { "name": "page", "in": "query", "schema": { "type": "integer", "minimum": 1 } },
+          { "name": "pageSize", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100 } },
+          { "name": "category", "in": "query", "schema": { "$ref": "#/components/schemas/NotificationCategory" } },
+          { "name": "unread", "in": "query", "schema": { "type": "boolean" } }
         ],
         "responses": {
           "200": {
@@ -1010,6 +1018,63 @@
             }
           },
           "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/v1/notifications/cursor": {
+      "get": {
+        "summary": "List notifications with a cursor",
+        "description": "Get a stable cursor-paginated page of the authenticated user's notifications.",
+        "tags": ["Notifications"],
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "cursor", "in": "query", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100 } },
+          { "name": "category", "in": "query", "schema": { "$ref": "#/components/schemas/NotificationCategory" } },
+          { "name": "unread", "in": "query", "schema": { "type": "boolean" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cursor-paginated notifications and server-authoritative unread count",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/NotificationListResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/v1/notifications/bulk-delete": {
+      "delete": {
+        "summary": "Delete selected notifications",
+        "description": "Delete selected notifications owned by the authenticated user; payment and dispute records are retained.",
+        "tags": ["Notifications"],
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["notificationIds"],
+                "properties": {
+                  "notificationIds": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 500,
+                    "items": { "type": "string", "format": "uuid" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Deletion result and updated unread count" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "400": { "$ref": "#/components/responses/BadRequest" }
         }
       }
     },
