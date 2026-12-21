@@ -33,6 +33,8 @@
     "perf:all": "bun run scripts/perf/run-k6.ts all",
     "perf:validate-config": "bun run scripts/perf/validate-config.ts",
     "validate:migrations": "bun run scripts/validate-migrations.ts",
+    "validate:migration-safety": "bun run scripts/validate-migration-safety.ts",
+    "validate:migration-safety:all": "bun run scripts/validate-migration-safety.ts --all",
     "check:migration-checksums": "bun run scripts/check-migration-checksums.ts",
     "validate:search-schema": "bun run scripts/validate-search-schema.ts",
     "db:seed": "bun run database/seed.ts"

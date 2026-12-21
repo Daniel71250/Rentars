@@ -98,6 +98,22 @@ jobs:
         # cause a failure (the script always exits 1 on any duplicate for maximum
         # safety — see MIGRATIONS_NAMING.md for the canonical ordering).
 
+      - name: Validate migration safety metadata (#1180)
+        working-directory: apps/backend
+        run: bun run validate:migration-safety
+        # Fails the build when any migration file that is NOT already locked in
+        # migrations.lock.json lacks the required safety-metadata header defined
+        # in MIGRATIONS_NAMING.md. The header must classify each new migration
+        # as reversible: yes | no | forward-fix-only, declare its risk level,
+        # lock mode, backfill strategy, data-loss impact, and a documented
+        # recovery path. Destructive DDL (DROP TABLE/COLUMN, TRUNCATE, type
+        # narrowing, REVOKE, DROP POLICY) additionally requires risk=high|critical,
+        # a non-"none" data-loss description, and a named human reviewer —
+        # `reviewed-by: automation` is rejected for destructive changes.
+        # Already-applied migrations listed in the lock file are grandfathered
+        # and never re-checked here (editing them is already blocked by the
+        # checksum drift step above).
+
   # ─── Job 2: Unit tests ───────────────────────────────────────────────────────
   # Covers all files under tests/unit/, including:
   #   - emailLayout.test.ts   (shared email layout — HTML wrapping, plaintext, escaping)
