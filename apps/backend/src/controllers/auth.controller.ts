@@ -160,6 +160,10 @@ export async function logout(req: Request, res: Response): Promise<void> {
   }
 
   if (userId) {
+    const pushDetach = await removeAllPushSubscriptionsForUser(userId);
+    if (!pushDetach.success) {
+      console.error('[Auth] Failed to detach push subscriptions on logout:', pushDetach.error);
+    }
     await securityLogger.logAuthEvent('logout', userId);
     await auditLogger.log({
       actorId: userId,

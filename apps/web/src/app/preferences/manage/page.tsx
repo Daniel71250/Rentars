@@ -53,6 +53,7 @@ export default function ManagePreferencesPage() {
   const [errorMsg, setErrorMsg] = useState('');
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState('');
+  const [confirmingUnsubscribe, setConfirmingUnsubscribe] = useState(false);
 
   // Build the base URL for token-authenticated requests
   const apiBase = `${API_URL}/api/v1/notifications/manage-preferences?token=${encodeURIComponent(token)}`;
@@ -76,22 +77,22 @@ export default function ManagePreferencesPage() {
       .then((data) => {
         setPrefs(data);
         setStatus('ready');
-
-        // Honour one-click unsubscribe immediately if ?unsubscribe=1
-        if (unsubscribeAll) {
-          handleUnsubscribeAll(data);
-        }
+        if (unsubscribeAll) setConfirmingUnsubscribe(true);
       })
       .catch((err: Error) => {
         setStatus('error');
         setErrorMsg(err.message);
       });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token]);
+  }, [token, apiBase, unsubscribeAll]);
 
   // ── Patch helper ───────────────────────────────────────────────────────────
   const patch = useCallback(
-    async (updates: Partial<NotificationPreferences> & { unsubscribe_all?: boolean }) => {
+    async (
+      updates: Partial<NotificationPreferences> & {
+        unsubscribe_all?: boolean;
+        confirm?: boolean;
+      },
+    ) => {
       setSaving(true);
       setSavedMsg('');
       try {
@@ -118,14 +119,14 @@ export default function ManagePreferencesPage() {
     [apiBase],
   );
 
-  // ── One-click unsubscribe ──────────────────────────────────────────────────
-  const handleUnsubscribeAll = useCallback(
-    async (_currentPrefs?: NotificationPreferences) => {
-      const result = await patch({ unsubscribe_all: true });
-      if (result) setStatus('unsubscribed');
-    },
-    [patch],
-  );
+  // ── Confirmed unsubscribe ──────────────────────────────────────────────────
+  const confirmUnsubscribeAll = useCallback(async () => {
+    const result = await patch({ unsubscribe_all: true, confirm: true });
+    if (result) {
+      setStatus('unsubscribed');
+      setConfirmingUnsubscribe(false);
+    }
+  }, [patch]);
 
   // ── Toggle handlers ────────────────────────────────────────────────────────
   const toggleChannel = async (key: 'email_notifications' | 'push_notifications') => {
@@ -220,6 +221,40 @@ export default function ManagePreferencesPage() {
         </div>
       )}
 
+      {confirmingUnsubscribe && (
+        <section
+          aria-labelledby="unsubscribe-confirmation-title"
+          className="mb-5 rounded-xl border border-red-200 bg-red-50 p-5"
+          data-testid="unsubscribe-confirmation"
+        >
+          <h2 id="unsubscribe-confirmation-title" className="font-semibold text-red-900">
+            Unsubscribe from optional emails?
+          </h2>
+          <p className="mt-2 text-sm text-red-800">
+            You will stop receiving optional notification emails. Essential account and security
+            emails will continue.
+          </p>
+          <div className="mt-4 flex justify-end gap-3">
+            <button
+              type="button"
+              onClick={() => setConfirmingUnsubscribe(false)}
+              disabled={saving}
+              className="rounded px-3 py-2 text-sm text-gray-700 hover:bg-white disabled:opacity-50"
+            >
+              Keep my preferences
+            </button>
+            <button
+              type="button"
+              onClick={confirmUnsubscribeAll}
+              disabled={saving}
+              className="rounded bg-red-700 px-3 py-2 text-sm font-medium text-white hover:bg-red-800 disabled:opacity-50"
+            >
+              {saving ? 'Saving…' : 'Confirm unsubscribe'}
+            </button>
+          </div>
+        </section>
+      )}
+
       {/* Channels */}
       <section
         className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-xl p-5 mb-5"
@@ -265,7 +300,7 @@ export default function ManagePreferencesPage() {
       {/* Unsubscribe all */}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <button
-          onClick={() => handleUnsubscribeAll()}
+          onClick={() => setConfirmingUnsubscribe(true)}
           disabled={saving || !prefs.email_notifications}
           className="text-sm text-gray-500 hover:text-red-600 underline disabled:opacity-40 disabled:cursor-not-allowed transition"
           data-testid="unsubscribe-all-btn"

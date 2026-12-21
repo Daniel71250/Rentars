@@ -32,7 +32,6 @@ import {
   getReceiptEligibility,
   getReceiptSnapshot,
   createReceiptDownloadUrl,
-  RECEIPT_URL_TTL_SECONDS,
 } from '@/services/receipt.service.js';
 import {
   submitTransaction,
@@ -1060,7 +1059,7 @@ export async function createRefundRequest(req: AuthRequest, res: Response): Prom
  * payment completion and is generated from verified ledger records.
  */
 export async function getReceipt(req: AuthRequest, res: Response): Promise<void> {
-  const bookingId = req.params.bookingId;
+  const bookingId = req.params.bookingId ?? req.params.id;
   if (typeof bookingId !== 'string' || !bookingId.trim()) {
     res.status(400).json({ error: { code: 'INVALID_BOOKING_ID', message: 'Booking ID is required' } });
     return;
@@ -1107,9 +1106,48 @@ export async function getReceipt(req: AuthRequest, res: Response): Promise<void>
     paymentStatus: snapshot.payment_status,
     issuedAt: snapshot.issued_at,
     downloadUrl,
-    expiresInSeconds: RECEIPT_URL_TTL_SECONDS,
+    expiresInSeconds: downloadUrl.expiresInSeconds,
     correlationId: ctx.correlationId,
   });
+}
+
+/**
+ * GET /api/v1/payments/booking/:bookingId/receipt/download
+ * Issue a short-lived participant-scoped receipt download token.
+ */
+export async function getReceiptDownloadUrl(req: AuthRequest, res: Response): Promise<void> {
+  const bookingId = req.params.bookingId ?? req.params.id;
+  if (typeof bookingId !== 'string' || !bookingId.trim()) {
+    res.status(400).json({ error: { code: 'INVALID_BOOKING_ID', message: 'Booking ID is required' } });
+    return;
+  }
+
+  const ctx = resolveCorrelation(req, bookingId);
+  applyCorrelationHeaders(res, ctx);
+  const participant = await resolveBookingParticipant(req, bookingId);
+  if (!participant.ok) {
+    res.status(participant.status).json(correlatedError(ctx, participant.code, participant.message));
+    return;
+  }
+
+  try {
+    const snapshot = await getReceiptSnapshot(bookingId);
+    if (!snapshot) {
+      res.status(404).json(correlatedError(ctx, 'RECEIPT_NOT_FOUND', 'Receipt snapshot not found'));
+      return;
+    }
+    const download = await createReceiptDownloadUrl({
+      bookingId,
+      receiptId: snapshot.id,
+      requesterId: req.userId!,
+      role: participant.role,
+    });
+    res.json({ ...download, correlationId: ctx.correlationId });
+  } catch (err) {
+    const code = (err as { code?: string }).code ?? 'RECEIPT_DOWNLOAD_FAILED';
+    const status = code === 'FORBIDDEN' ? 403 : 404;
+    res.status(status).json(correlatedError(ctx, code, err instanceof Error ? err.message : 'Receipt download failed'));
+  }
 }
 
 /**
@@ -1132,14 +1170,9 @@ export async function downloadReceipt(req: AuthRequest, res: Response): Promise<
   applyCorrelationHeaders(res, ctx);
 
   try {
-    const { pdf, filename } = await createReceiptDownloadUrl
-      ? await (async () => {
-          const { verifyReceiptDownloadToken, renderReceiptPdf } = await import('@/services/receipt.service.js');
-          const verified = await verifyReceiptDownloadToken({ receiptId, token, requesterId: req.userId! });
-          const rendered = await renderReceiptPdf(verified.receiptId);
-          return { pdf: rendered.pdf, filename: rendered.filename };
-        })()
-      : { pdf: Buffer.alloc(0), filename: 'receipt.pdf' };
+    const { verifyReceiptDownloadToken, renderReceiptPdf } = await import('@/services/receipt.service.js');
+    const verified = await verifyReceiptDownloadToken({ receiptId, token, requesterId: req.userId! });
+    const { pdf, filename } = await renderReceiptPdf(verified.receiptId);
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);

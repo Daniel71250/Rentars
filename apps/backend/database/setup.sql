@@ -109,3 +109,6 @@
 \i migrations/00074_booking_pricing_snapshot.sql
 \i migrations/007_create_reconciliation_cases.sql
 \i migrations/00075_schema_version_tracking.sql
+\i migrations/00102_booking_reminder_schedule_versions.sql
+\i migrations/00103_push_consent_default.sql
+\i migrations/00104_payment_receipts.sql

@@ -89,7 +89,10 @@ export default async function RootLayout({ children }: { children: React.ReactNo
                   try {
                     var controller = navigator.serviceWorker.controller;
                     if (controller) {
-                      controller.postMessage({ type: 'PURGE_USER_CACHES', reason: reason });
+                      controller.postMessage({
+                        type: reason === 'logout' ? 'LOGOUT' : 'PURGE_USER_CACHES',
+                        reason: reason
+                      });
                     }
                   } catch (err) {
                     console.warn('SW cache purge failed:', err);
