@@ -49,9 +49,15 @@ import routes from './routes/index.js';
 import { setupOpenApiRoutes } from './config/swagger.js';
 import { validateBlockchainConfig } from './blockchain/config.js';
 import { validateContractRegistry } from './blockchain/contractRegistry.js';
+import { verifyDeploymentManifest } from './blockchain/deploymentManifest.js';
+import { validateStellarNetworkConfig } from './blockchain/networkConfig.js';
 import { startSyncScheduler } from './services/cleanup-schedular.js';
 import { startRateRefreshLoop } from './services/exchangeRate.service.js';
 import { startProbeScheduler, stopProbeScheduler } from './services/probe-scheduler.js';
+import {
+  getProviderHealthSnapshot,
+  getReconciliationStatus,
+} from './services/providerHealth.service.js';
 
 // ── Validate blockchain config early (before the server binds) ────────────────
 const configErrors = validateBlockchainConfig();
@@ -62,6 +68,25 @@ if (process.env.NODE_ENV !== 'test' && configErrors.length > 0) {
   structuredLog({
     level: 'error',
     message: 'Blockchain configuration validation failed',
+    timestamp: new Date().toISOString(),
+    details: errorDetails,
+  });
+  process.exit(1);
+}
+
+// ── Validate centralized Stellar network configuration ───────────────────────
+// Ensures the configured network (testnet/mainnet/local), RPC endpoint and
+// contract IDs are mutually consistent.  A valid-looking address from the
+// wrong network must never reach wallet or payment flows, so any mismatch is
+// fatal outside of tests.
+const networkErrors = validateStellarNetworkConfig();
+if (process.env.NODE_ENV !== 'test' && networkErrors.length > 0) {
+  const errorDetails = networkErrors
+    .map((err) => `  - ${err.field}: ${err.message}`)
+    .join('\n');
+  structuredLog({
+    level: 'error',
+    message: 'Stellar network configuration validation failed',
     timestamp: new Date().toISOString(),
     details: errorDetails,
   });
@@ -81,6 +106,49 @@ if (process.env.NODE_ENV !== 'test' && registryErrors.length > 0) {
     details: errorDetails,
   });
   process.exit(1);
+}
+
+// ── Verify configured contract IDs against the deployment manifest ───────────
+// The manifest is optional: when it is absent (e.g. local dev) verification is
+// skipped.  When present, mismatches are fatal in production and warnings
+// elsewhere.  Only non-secret identifiers are ever logged.
+const manifestVerification = verifyDeploymentManifest();
+if (manifestVerification.status === 'mismatch') {
+  const errorDetails = manifestVerification.mismatches
+    .map((m) => `  - ${m.contract}.${m.field}: configured=${m.configured} manifest=${m.manifest}`)
+    .join('\n');
+  const isProduction = env.NODE_ENV === 'production';
+  structuredLog({
+    level: isProduction ? 'error' : 'warn',
+    message: isProduction
+      ? 'Deployment manifest verification failed — configured contract IDs do not match the signed deployment manifest'
+      : 'Deployment manifest verification mismatch (non-production, continuing)',
+    timestamp: new Date().toISOString(),
+    manifestPath: manifestVerification.manifestPath,
+    network: manifestVerification.network,
+    commit: manifestVerification.commit,
+    details: errorDetails,
+  });
+  if (isProduction) {
+    process.exit(1);
+  }
+} else if (manifestVerification.status === 'verified') {
+  structuredLog({
+    level: 'info',
+    message: 'Deployment manifest verified — configured contract IDs match the manifest',
+    timestamp: new Date().toISOString(),
+    manifestPath: manifestVerification.manifestPath,
+    network: manifestVerification.network,
+    commit: manifestVerification.commit,
+  });
+} else if (manifestVerification.status === 'error') {
+  structuredLog({
+    level: 'warn',
+    message: 'Deployment manifest could not be verified',
+    timestamp: new Date().toISOString(),
+    manifestPath: manifestVerification.manifestPath,
+    reason: manifestVerification.reason,
+  });
 }
 
 export const app = express();
@@ -136,6 +204,19 @@ app.use(metricsMiddleware);
 
 // ── 12. /metrics scrape endpoint ───────────────────────────────────────────────
 app.use(metricsRouter);
+
+// ── 12b. Provider health / reconciliation status endpoint ──────────────────────
+// Exposes the escrow-provider circuit breaker state and pending reconciliation
+// work so operators can distinguish "provider unavailable" from "payment
+// failed" without inspecting logs.
+app.get('/health/providers', (_req, res) => {
+  res.json({
+    status: 'ok',
+    network: env.STELLAR_NETWORK,
+    providers: getProviderHealthSnapshot(),
+    reconciliation: getReconciliationStatus(),
+  });
+});
 
 // ── 13. Application routes ────────────────────────────────────────────────────
 app.use(routes);

@@ -58,6 +58,40 @@ export interface InboxRecord {
     correlation_id: string | null;
     booking_id: string | null;
     operation_id: string | null;
+    /** Provider-side event id (e.g. Stripe event id, Stellar tx hash). */
+    provider_event_id: string | null;
+    /** Provider name that emitted the event, when applicable. */
+    provider: string | null;
+    /** Discrepancy classification recorded for operator review, if any. */
+    failure_class: ReconciliationFailureClass | null;
+}
+
+/**
+ * Classification of a reconciliation discrepancy.
+ *
+ * Transient delays are kept separate from hard mismatches so operators can
+ * distinguish "wait for the provider" from "a human must investigate".
+ */
+export type ReconciliationFailureClass =
+    | 'transient_delay'
+    | 'amount_mismatch'
+    | 'account_mismatch'
+    | 'booking_mismatch'
+    | 'unknown_event';
+
+export interface ProviderEventContext extends CorrelationContext {
+    /** Provider-side event id used for durable deduplication. */
+    providerEventId?: string | null;
+    /** Provider name (e.g. `stripe`, `stellar`). */
+    provider?: string | null;
+}
+
+/**
+ * Normalise a provider event id before persistence.  Returns null for values
+ * that are missing or not opaque identifiers.
+ */
+export function sanitizeProviderEventId(value: string | null | undefined): string | null {
+    return sanitizeCorrelationId(value);
 }
 
 /**
@@ -146,6 +180,34 @@ export interface LagReport {
     lag: bigint;
 }
 
+/**
+ * A single ledger event as delivered by the chain indexer.  `sequence` is a
+ * monotonically increasing, gap-free integer assigned by the indexer; it is
+ * the stable cursor used for keyset pagination.
+ */
+export interface LedgerEvent {
+    sequence: bigint;
+    event_key: string;
+    /** Raw event payload; escrow transitions must be derived from this only. */
+    payload: Record<string, unknown>;
+}
+
+export interface PageResult {
+    /** Events in ascending `sequence` order, at most `pageSize` entries. */
+    events: LedgerEvent[];
+    /** Cursor to persist after this page is fully projected. */
+    nextCursor: string;
+    /** True when no further events exist beyond this page. */
+    done: boolean;
+}
+
+/**
+ * Hard upper bound on events processed per page.  Kept small so a single
+ * worker tick stays well within Soroban/RPC resource limits and so a crash
+ * mid-page only ever replays a bounded amount of work.
+ */
+export const MAX_PAGE_SIZE = 50;
+
 // ─── Event Inbox ──────────────────────────────────────────────────────────────
 
 /**
@@ -161,8 +223,31 @@ export interface LagReport {
 export async function recordEventInbox(
     eventKey: string,
     workerId: string,
-    context: CorrelationContext = {},
+    context: ProviderEventContext = {},
 ): Promise<ServiceResponse<{ isNew: boolean }>> {
+    const providerEventId = sanitizeProviderEventId(context.providerEventId);
+    const provider = sanitizeCorrelationId(context.provider);
+
+    // Durable provider-event dedupe: if this provider event id was already
+    // ingested under a different event_key, treat it as a duplicate delivery.
+    if (providerEventId) {
+        const { data: existing, error: existingError } = await supabase
+            .from('ledger_event_inbox')
+            .select('event_key')
+            .eq('provider_event_id', providerEventId)
+            .maybeSingle();
+
+        if (existingError) {
+            return {
+                success: false,
+                error: `Failed to check provider event id: ${existingError.message}`,
+            };
+        }
+        if (existing && (existing as InboxRecord).event_key !== eventKey) {
+            return { success: true, data: { isNew: false } };
+        }
+    }
+
     const { data, error } = await supabase
         .from('ledger_event_inbox')
         .upsert(
@@ -175,6 +260,8 @@ export async function recordEventInbox(
                 correlation_id: sanitizeCorrelationId(context.correlationId),
                 booking_id: sanitizeCorrelationId(context.bookingId),
                 operation_id: sanitizeCorrelationId(context.operationId),
+                provider_event_id: providerEventId,
+                provider,
             },
             { onConflict: 'event_key', ignoreDuplicates: true },
         )
@@ -250,16 +337,34 @@ export async function loadEventCorrelation(
 export async function markEventProjected(
     eventKey: string,
 ): Promise<ServiceResponse<void>> {
-    const { error } = await supabase
+    // Guarded transition: only a non-terminal inbox row may move to
+    // 'projected'.  Replaying the same event therefore cannot flip a terminal
+    // record twice or overwrite a dead-lettered event.
+    const { data, error } = await supabase
         .from('ledger_event_inbox')
         .update({
             status: 'projected',
             projected_at: new Date().toISOString(),
         })
-        .eq('event_key', eventKey);
+        .eq('event_key', eventKey)
+        .in('status', ['received'])
+        .select('event_key')
+        .maybeSingle();
 
     if (error) {
         return { success: false, error: `Failed to mark event projected: ${error.message}` };
+    }
+
+    if (!data) {
+        // Either already projected (idempotent no-op) or dead-lettered.
+        const statusResult = await isEventProjected(eventKey);
+        if (statusResult.success && statusResult.data) {
+            return { success: true };
+        }
+        return {
+            success: false,
+            error: `Event ${eventKey} is not in a projectable state`,
+        };
     }
 
     return { success: true };
@@ -307,23 +412,68 @@ export async function quarantineEvent(
     eventKey: string,
     reason: string,
     context: CorrelationContext = {},
+    failureClass: ReconciliationFailureClass = 'unknown_event',
 ): Promise<ServiceResponse<void>> {
+    // Never demote an already-projected event into the dead-letter queue.
     const { error } = await supabase
         .from('ledger_event_inbox')
         .update({
             status: 'dead_letter',
             last_error: reason,
+            failure_class: failureClass,
         })
-        .eq('event_key', eventKey);
+        .eq('event_key', eventKey)
+        .neq('status', 'projected');
 
     if (error) {
         return { success: false, error: `Failed to quarantine event: ${error.message}` };
     }
 
+    metrics.reconciliationFailureClass.inc({ failure_class: failureClass });
     console.error(
-        `[LedgerSync] DEAD_LETTER event_key=${eventKey}${formatCorrelationContext(context)} reason="${reason}"`,
+        `[LedgerSync] DEAD_LETTER event_key=${eventKey} failure_class=${failureClass}` +
+            `${formatCorrelationContext(context)} reason="${reason}"`,
     );
     return { success: true };
+}
+
+/**
+ * Record a discrepancy for operator review without settling the booking.
+ *
+ * Used when an event is unmatched or inconsistent (amount/account/booking
+ * mismatch).  The inbox row is moved to `dead_letter` with a classification so
+ * it surfaces in the operator review queue, and the booking is never settled.
+ */
+export async function recordDiscrepancyForReview(
+    eventKey: string,
+    failureClass: ReconciliationFailureClass,
+    reason: string,
+    context: CorrelationContext = {},
+): Promise<ServiceResponse<void>> {
+    return quarantineEvent(eventKey, reason, context, failureClass);
+}
+
+/**
+ * List inbox events awaiting operator review (dead-lettered or classified).
+ */
+export async function listReviewQueue(
+    workerId?: string,
+): Promise<ServiceResponse<InboxRecord[]>> {
+    let query = supabase
+        .from('ledger_event_inbox')
+        .select('*')
+        .eq('status', 'dead_letter')
+        .order('received_at', { ascending: true });
+
+    if (workerId) {
+        query = query.eq('worker_id', workerId);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+        return { success: false, error: `Failed to list review queue: ${error.message}` };
+    }
+    return { success: true, data: (data ?? []) as InboxRecord[] };
 }
 
 // ─── Cursor Management ────────────────────────────────────────────────────────
@@ -375,6 +525,31 @@ export async function loadCursor(
     }
 
     return { success: true, data: (data as CursorRecord | null)?.last_value ?? null };
+}
+
+/**
+ * Load the durable checkpoint for a reconciliation worker.
+ *
+ * Returns `null` when the worker has never checkpointed, so the caller starts
+ * from the beginning rather than skipping events.
+ */
+export async function loadCheckpoint(
+    workerKey: string,
+): Promise<ServiceResponse<string | null>> {
+    return loadCursor(workerKey);
+}
+
+/**
+ * Persist the durable checkpoint for a reconciliation worker.
+ *
+ * Checkpoints are only advanced after the corresponding events are durably
+ * recorded, so a restart resumes from the last safe point without gaps.
+ */
+export async function saveCheckpoint(
+    workerKey: string,
+    value: string,
+): Promise<ServiceResponse<void>> {
+    return saveCursor(workerKey, value);
 }
 
 // ─── Lag Measurement ─────────────────────────────────────────────────────────
@@ -466,6 +641,136 @@ export async function retryDeadLetterEvent(
     return { success: true };
 }
 
+// ─── Bounded Page Processing ──────────────────────────────────────────────────
+
+/**
+ * Fetch one bounded page of ledger events strictly after `afterSequence`.
+ *
+ * Keyset (cursor) pagination — never offset-based — so concurrent inserts
+ * cannot cause duplicates or gaps.  `pageSize` is clamped to `MAX_PAGE_SIZE`.
+ */
+export async function fetchEventPage(
+    afterSequence: bigint,
+    pageSize: number = MAX_PAGE_SIZE,
+): Promise<ServiceResponse<PageResult>> {
+    const limit = Math.max(1, Math.min(pageSize, MAX_PAGE_SIZE));
+
+    const { data, error } = await supabase
+        .from('ledger_events')
+        .select('sequence, event_key, payload')
+        .gt('sequence', afterSequence.toString())
+        .order('sequence', { ascending: true })
+        .limit(limit);
+
+    if (error) {
+        return { success: false, error: `Failed to fetch event page: ${error.message}` };
+    }
+
+    const events: LedgerEvent[] = (data ?? []).map((row) => ({
+        sequence: BigInt(row.sequence as string),
+        event_key: row.event_key as string,
+        payload: (row.payload ?? {}) as Record<string, unknown>,
+    }));
+
+    const last = events.length > 0 ? events[events.length - 1].sequence : afterSequence;
+
+    return {
+        success: true,
+        data: {
+            events,
+            nextCursor: last.toString(),
+            done: events.length < limit,
+        },
+    };
+}
+
+/**
+ * Process ledger events in bounded pages, resuming from the persisted cursor.
+ *
+ * Guarantees:
+ *  - Each event is applied at most once (delegated to `processEventOnce`).
+ *  - The cursor only advances after a page is fully projected, so a crash
+ *    mid-page replays that page — duplicates are skipped by the inbox.
+ *  - Escrow transitions are only applied through `project`, which callers must
+ *    derive from verified ledger payloads (never from off-chain callbacks).
+ *
+ * @param cursorKey  - Worker identity, e.g. `"escrow_sync"`.
+ * @param project    - Applies domain side effects for one verified event.
+ * @param options.maxPages - Stop after this many pages (bounds a single tick).
+ */
+export async function processEventPages(
+    cursorKey: string,
+    project: (event: LedgerEvent) => Promise<void>,
+    {
+        maxPages = 10,
+        pageSize = MAX_PAGE_SIZE,
+        maxAttempts = 5,
+    }: { maxPages?: number; pageSize?: number; maxAttempts?: number } = {},
+): Promise<ServiceResponse<{ processed: number; deadLettered: number; cursor: string; done: boolean }>> {
+    const cursorResult = await loadCursor(cursorKey);
+    if (!cursorResult.success) {
+        return { success: false, error: cursorResult.error };
+    }
+
+    let cursor = BigInt(cursorResult.data ?? '0');
+    let processed = 0;
+    let deadLettered = 0;
+    let done = false;
+
+    for (let page = 0; page < maxPages; page++) {
+        const pageResult = await fetchEventPage(cursor, pageSize);
+        if (!pageResult.success) {
+            return { success: false, error: pageResult.error };
+        }
+
+        const { events, nextCursor, done: pageDone } = pageResult.data;
+        done = pageDone;
+
+        if (events.length === 0) {
+            break;
+        }
+
+        for (const event of events) {
+            const outcome = await processEventOnce(
+                { eventKey: event.event_key, workerId: cursorKey },
+                () => project(event),
+                { maxAttempts },
+            );
+
+            if (!outcome.success) {
+                // Stop the page; cursor is NOT advanced past this event so the
+                // next tick retries it rather than silently skipping it.
+                return {
+                    success: false,
+                    error: `Failed processing ${event.event_key}: ${outcome.error}`,
+                };
+            }
+
+            if (outcome.data.outcome === 'dead_letter') {
+                deadLettered++;
+            } else if (outcome.data.outcome === 'projected') {
+                processed++;
+            }
+        }
+
+        // Persist cursor only after the whole page is projected.
+        const saveResult = await saveCursor(cursorKey, nextCursor);
+        if (!saveResult.success) {
+            return { success: false, error: saveResult.error };
+        }
+        cursor = BigInt(nextCursor);
+
+        if (pageDone) {
+            break;
+        }
+    }
+
+    return {
+        success: true,
+        data: { processed, deadLettered, cursor: cursor.toString(), done },
+    };
+}
+
 // ─── Idempotent Projection Helper ─────────────────────────────────────────────
 
 /**
@@ -496,16 +801,21 @@ export async function processEventOnce(
         correlationId,
         bookingId,
         operationId,
-    }: { eventKey: string; workerId: string } & CorrelationContext,
+        providerEventId,
+        provider,
+    }: { eventKey: string; workerId: string } & ProviderEventContext,
     project: (context: CorrelationContext) => Promise<void>,
     { maxAttempts = 5 }: { maxAttempts?: number } = {},
 ): Promise<ServiceResponse<{ outcome: 'projected' | 'skipped' | 'dead_letter' }>> {
     // 1. Record in inbox — idempotent; duplicate delivery → isNew = false.
-    //    Correlation IDs are persisted so a restart can restore the context.
+    //    Correlation IDs and provider event ids are persisted so a restart can
+    //    restore the context and deduplicate redelivered provider events.
     const inboxResult = await recordEventInbox(eventKey, workerId, {
         correlationId,
         bookingId,
         operationId,
+        providerEventId,
+        provider,
     });
     if (!inboxResult.success) {
         finish('failed');
@@ -554,6 +864,7 @@ export async function processEventOnce(
         return { success: true, data: { outcome: 'projected' } };
     } catch (err) {
         const message = (err as Error).message;
+        const failureClass = classifyReconciliationError(err);
         const failureResult = await recordEventAttemptFailure(eventKey, message);
 
         if (!failureResult.success) {
@@ -561,8 +872,15 @@ export async function processEventOnce(
             return { success: false, error: failureResult.error };
         }
 
-        if (failureResult.data.attempts >= maxAttempts) {
-            await quarantineEvent(eventKey, message, context);
+        metrics.reconciliationRetries.inc({ worker: workerId });
+
+        // Hard mismatches go straight to operator review; transient delays
+        // retry until maxAttempts is exhausted.
+        if (
+            failureClass !== 'transient_delay' ||
+            failureResult.data.attempts >= maxAttempts
+        ) {
+            await quarantineEvent(eventKey, message, context, failureClass);
             return { success: true, data: { outcome: 'dead_letter' } };
         }
 
@@ -576,6 +894,23 @@ export async function processEventOnce(
             error: `Projection failed (attempt ${failureResult.data.attempts})${formatCorrelationContext(context)}: ${message}`,
         };
     }
+}
+
+/**
+ * Classify a projection error into a reconciliation failure class.
+ *
+ * Transient delays (network/timeouts/rate limits) are separated from hard
+ * mismatches so they are retried rather than surfaced as discrepancies.
+ */
+export function classifyReconciliationError(err: unknown): ReconciliationFailureClass {
+    const message = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+    if (/amount|mismatch.*amount|underpaid|overpaid/.test(message)) return 'amount_mismatch';
+    if (/account|wallet|address/.test(message)) return 'account_mismatch';
+    if (/booking|reservation/.test(message)) return 'booking_mismatch';
+    if (/timeout|timed out|network|econn|rate.?limit|temporar|unavailable|503|429/.test(message)) {
+        return 'transient_delay';
+    }
+    return 'unknown_event';
 }
 
 // ─── Payment Reconciliation ───────────────────────────────────────────────────
@@ -721,6 +1056,20 @@ export interface ReconciliationReport {
     settled: boolean;
     /** True when no provider callback has been observed for this booking. */
     missing_provider_callback: boolean;
+    /**
+     * True when the booking has a deferred escrow operation that has not yet
+     * been confirmed by the provider.  Operators use this to distinguish a
+     * genuinely unpaid booking from one whose confirmation is still queued.
+     */
+    pending_escrow_confirmation: boolean;
+    /**
+     * True when the derived state is consistent with the provider's reported
+     * state (or no provider state was supplied).  False signals a divergence
+     * that requires operator reconciliation.
+     */
+    reconciled: boolean;
+    /** Human-readable reconciliation notes for operators (never secrets). */
+    reconciliation_notes: string[];
 }
 
 /**
@@ -734,6 +1083,12 @@ export interface ReconciliationReport {
 export function reconcilePaymentEvents(
     bookingId: string,
     events: readonly PaymentLedgerEvent[],
+    options: {
+        /** Provider-reported status, when available after recovery. */
+        providerStatus?: DerivedPaymentStatus | null;
+        /** True when a deferred escrow confirmation is still queued. */
+        pendingEscrowConfirmation?: boolean;
+    } = {},
 ): ReconciliationReport {
     const counts = new Map<string, number>();
     for (const event of events) {
@@ -750,6 +1105,30 @@ export function reconcilePaymentEvents(
     const hasProviderCallback = events.some(
         (e) => e.external_reference !== null && e.event_type !== 'attempt',
     );
+
+    const pending_escrow_confirmation = options.pendingEscrowConfirmation === true;
+    const reconciliation_notes: string[] = [];
+
+    if (duplicate_event_ids.length > 0) {
+        reconciliation_notes.push(
+            `collapsed ${duplicate_event_ids.length} duplicate event(s)`,
+        );
+    }
+    if (!hasProviderCallback) {
+        reconciliation_notes.push('no provider callback observed');
+    }
+    if (pending_escrow_confirmation) {
+        reconciliation_notes.push('deferred escrow confirmation still queued');
+    }
+
+    let reconciled = true;
+    const providerStatus = options.providerStatus ?? null;
+    if (providerStatus !== null && providerStatus !== derived_status) {
+        reconciled = false;
+        reconciliation_notes.push(
+            `provider reported ${providerStatus} but ledger derives ${derived_status}`,
+        );
+    }
 
     return {
         booking_id: bookingId,
@@ -768,5 +1147,199 @@ export function reconcilePaymentEvents(
                             : 'attempt',
         ),
         missing_provider_callback: !hasProviderCallback,
+        pending_escrow_confirmation,
+        reconciled,
+        reconciliation_notes,
     };
+}
+
+// ─── Deferred Escrow Reconciliation ───────────────────────────────────────────
+
+/**
+ * A deferred escrow operation queued while the provider was unavailable.
+ *
+ * Deferred operations are durable (persisted in the inbox) and keyed by a
+ * deterministic `operation_key` so replay after recovery cannot duplicate the
+ * provider call or the resulting ledger event.
+ */
+export interface DeferredEscrowOperation {
+    /** Deterministic idempotency key, e.g. `escrow:confirm:booking:42`. */
+    operation_key: string;
+    booking_id: string;
+    /** Kind of escrow action that was deferred. */
+    operation_type: 'create_escrow' | 'confirm_escrow' | 'release_funds' | 'refund';
+    /** Correlation id propagated across the deferred call. */
+    correlation_id: string | null;
+    /** ISO timestamp when the operation was queued. */
+    queued_at: string;
+    /** Number of delivery attempts so far. */
+    attempts: number;
+}
+
+export interface EscrowReconciliationOutcome {
+    booking_id: string;
+    /** Operations that were applied during this reconciliation pass. */
+    applied_operations: string[];
+    /** Operations skipped because they were already applied (idempotent). */
+    skipped_operations: string[];
+    /** Operations that failed and remain queued for a later pass. */
+    failed_operations: string[];
+    /** Final derived payment status after reconciliation. */
+    derived_status: DerivedPaymentStatus;
+    /** True when the booking is fully reconciled with the provider. */
+    reconciled: boolean;
+    /** Operator-facing notes describing what happened. */
+    notes: string[];
+}
+
+/**
+ * Reconcile deferred escrow operations for a booking after provider recovery.
+ *
+ * Guarantees:
+ *  - Each deferred operation is applied at most once, keyed by
+ *    `operation_key`, so recovery replays cannot duplicate provider calls or
+ *    ledger events.
+ *  - A booking is never marked escrowed/paid unless the provider confirms it;
+ *    failed operations remain queued and are reported to operators.
+ *  - The returned outcome exposes reconciliation state for both users (via
+ *    `derived_status`/`reconciled`) and operators (via `notes`).
+ *
+ * @param bookingId  - Booking being reconciled.
+ * @param operations - Durable deferred operations queued during the outage.
+ * @param apply      - Applies one operation against the provider.  Must be
+ *                     idempotent with respect to `operation_key`.
+ * @param events     - Payment ledger events observed so far for the booking.
+ * @param options.providerStatus - Provider-reported status after recovery.
+ */
+export async function reconcileDeferredEscrowOperations(
+    bookingId: string,
+    operations: readonly DeferredEscrowOperation[],
+    apply: (operation: DeferredEscrowOperation) => Promise<void>,
+    events: readonly PaymentLedgerEvent[] = [],
+    options: { providerStatus?: DerivedPaymentStatus | null } = {},
+): Promise<ServiceResponse<EscrowReconciliationOutcome>> {
+    const applied_operations: string[] = [];
+    const skipped_operations: string[] = [];
+    const failed_operations: string[] = [];
+    const notes: string[] = [];
+
+    // Deterministic ordering so recovery passes are reproducible.
+    const ordered = [...operations].sort((a, b) =>
+        a.queued_at < b.queued_at ? -1 : a.queued_at > b.queued_at ? 1 : a.operation_key < b.operation_key ? -1 : 1,
+    );
+
+    for (const operation of ordered) {
+        const outcome = await processEventOnce(
+            {
+                eventKey: operation.operation_key,
+                workerId: 'escrow_reconcile',
+                correlationId: operation.correlation_id,
+                bookingId: operation.booking_id,
+                operationId: operation.operation_key,
+            },
+            async () => {
+                await apply(operation);
+            },
+            { maxAttempts: 5 },
+        );
+
+        if (!outcome.success) {
+            failed_operations.push(operation.operation_key);
+            notes.push(`operation ${operation.operation_key} failed and remains queued`);
+            continue;
+        }
+
+        if (outcome.data.outcome === 'skipped') {
+            skipped_operations.push(operation.operation_key);
+        } else if (outcome.data.outcome === 'projected') {
+            applied_operations.push(operation.operation_key);
+        } else {
+            failed_operations.push(operation.operation_key);
+            notes.push(`operation ${operation.operation_key} dead-lettered`);
+        }
+    }
+
+    const report = reconcilePaymentEvents(bookingId, events, {
+        providerStatus: options.providerStatus ?? null,
+        pendingEscrowConfirmation: failed_operations.length > 0,
+    });
+
+    notes.push(...report.reconciliation_notes);
+
+    if (applied_operations.length > 0) {
+        notes.push(`applied ${applied_operations.length} deferred operation(s)`);
+    }
+    if (skipped_operations.length > 0) {
+        notes.push(`skipped ${skipped_operations.length} already-applied operation(s)`);
+    }
+
+    const reconciled = report.reconciled && failed_operations.length === 0;
+
+    console.info(
+        `[LedgerSync] RECONCILE booking_id=${bookingId} derived_status=${report.derived_status} ` +
+            `applied=${applied_operations.length} skipped=${skipped_operations.length} ` +
+            `failed=${failed_operations.length} reconciled=${reconciled}`,
+    );
+
+    return {
+        success: true,
+        data: {
+            booking_id: bookingId,
+            applied_operations,
+            skipped_operations,
+            failed_operations,
+            derived_status: report.derived_status,
+            reconciled,
+            notes,
+        },
+    };
+}
+
+/**
+ * Compare an off-chain booking record against the derived payment state and
+ * classify any discrepancy.  Returns `null` when the two agree.
+ *
+ * Never settles a booking: callers must route a non-null classification to
+ * `recordDiscrepancyForReview` so the discrepancy is visible to operators.
+ */
+export function classifyBookingDiscrepancy(
+    booking: { id: string; expected_amount?: string | null; currency?: string | null },
+    events: readonly PaymentLedgerEvent[],
+): ReconciliationFailureClass | null {
+    if (events.length === 0) return 'transient_delay';
+
+    const foreign = events.find((e) => e.booking_id !== booking.id);
+    if (foreign) return 'booking_mismatch';
+
+    if (booking.currency) {
+        const currencyMismatch = events.find(
+            (e) => e.event_type !== 'attempt' && e.currency !== booking.currency,
+        );
+        if (currencyMismatch) return 'amount_mismatch';
+    }
+
+    if (booking.expected_amount) {
+        const captured = deriveCapturedAmount(events);
+        const expected = BigInt(booking.expected_amount);
+        if (captured > 0n && captured !== expected) return 'amount_mismatch';
+    }
+
+    return null;
+}
+
+/**
+ * Emit queue-age and retry metrics for the operator review queue.
+ */
+export function recordReviewQueueMetrics(records: readonly InboxRecord[]): void {
+    const now = Date.now();
+    for (const record of records) {
+        const receivedAt = Date.parse(record.received_at);
+        if (!Number.isNaN(receivedAt)) {
+            const ageSeconds = Math.max(0, Math.floor((now - receivedAt) / 1000));
+            metrics.reconciliationQueueAgeSeconds.set(
+                { worker: record.worker_id },
+                ageSeconds,
+            );
+        }
+    }
 }

@@ -5,6 +5,35 @@ import {
   getHostProperties,
   updatePropertyStatus,
 } from '@/services/hostDashboard.service.js';
+import { parseDateRange } from '@/services/analytics/date-range.service.js';
+
+/** Currencies the ledger and host metrics support. Amounts are never converted implicitly. */
+const METRIC_CURRENCIES = ['USDC'] as const;
+
+/**
+ * Parses the shared metric window query (`from`, `to`, `timezone`, `currency`)
+ * used by host analytics endpoints. Returns either the period and currency, or
+ * an error message for a 422 response.
+ */
+function resolveMetricWindow(query: Record<string, unknown>):
+  | { ok: true; period: { from: string; to: string; timezone: string }; currency: string }
+  | { ok: false; error: string } {
+  const range = parseDateRange({ from: query.from, to: query.to, timezone: query.timezone });
+  if (!range.success) {
+    return { ok: false, error: range.error };
+  }
+
+  const requested = query.currency === undefined ? 'USDC' : String(query.currency);
+  if (!(METRIC_CURRENCIES as readonly string[]).includes(requested)) {
+    return { ok: false, error: `currency must be one of: ${METRIC_CURRENCIES.join(', ')}` };
+  }
+
+  return {
+    ok: true,
+    period: { from: range.data.meta.from, to: range.data.meta.to, timezone: range.data.meta.timezone },
+    currency: requested,
+  };
+}
 
 /**
  * GET /api/v1/host/dashboard
@@ -19,7 +48,13 @@ export async function getHostDashboard(req: AuthRequest, res: Response): Promise
     return;
   }
 
-  const result = await getHostDashboardSummary(hostId);
+  const window = resolveMetricWindow(req.query as Record<string, unknown>);
+  if (!window.ok) {
+    res.status(422).json({ error: window.error });
+    return;
+  }
+
+  const result = await getHostDashboardSummary(hostId, window.period, window.currency);
   if (!result.success) {
     res.status(400).json({ error: result.error });
     return;
@@ -38,6 +73,12 @@ export async function listHostProperties(req: AuthRequest, res: Response): Promi
   const hostId = req.userId;
   if (!hostId) {
     res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const window = resolveMetricWindow(req.query as Record<string, unknown>);
+  if (!window.ok) {
+    res.status(422).json({ error: window.error });
     return;
   }
 

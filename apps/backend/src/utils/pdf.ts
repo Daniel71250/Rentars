@@ -55,14 +55,83 @@ export function hexToRgb(hex: string): [number, number, number] {
 /**
  * Escape a string for use in a PDF string literal.
  * Exported so callers can sanitise dynamic text before passing it to PdfBuilder.
+ *
+ * Handles backslashes, parentheses, control characters, and non-ASCII text.
+ * Characters outside the WinAnsi (Latin-1) range are transliterated to a
+ * safe ASCII fallback so that user-controlled text can never break the PDF
+ * string literal or inject raw stream operators (issue #954).
  */
 export function pdfStr(s: string): string {
-  return s
+  if (s === null || s === undefined) return '';
+  const str = typeof s === 'string' ? s : String(s);
+  return str
     .replace(/\\/g, '\\\\')
     .replace(/\(/g, '\\(')
     .replace(/\)/g, '\\)')
     .replace(/\r/g, '\\r')
-    .replace(/\n/g, '\\n');
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, ' ')
+    // Strip remaining control characters (0x00–0x1F, 0x7F)
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    // Transliterate common international characters to ASCII equivalents
+    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/\u2026/g, '...')
+    .replace(/\u00A0/g, ' ')
+    // Any remaining non-ASCII characters fall back to '?'
+    .replace(/[^\x20-\x7e]/g, '?');
+}
+
+/**
+ * Format a monetary amount for display in a PDF, supporting internationalized
+ * currency codes and locale-aware grouping/decimal separators.
+ *
+ * Uses Intl.NumberFormat when available and falls back to a deterministic
+ * ASCII representation. Missing/invalid amounts render as an em dash so that
+ * optional fields never throw or leak "NaN"/"undefined" into the document.
+ */
+export function formatAmount(
+  amount: number | string | null | undefined,
+  currency?: string | null,
+  locale = 'en-US',
+): string {
+  if (amount === null || amount === undefined || amount === '') return '—';
+  const numeric = typeof amount === 'number' ? amount : Number(amount);
+  if (!Number.isFinite(numeric)) return '—';
+
+  const code = (currency ?? '').trim().toUpperCase();
+  const validCode = /^[A-Z]{3}$/.test(code) ? code : undefined;
+
+  try {
+    return new Intl.NumberFormat(locale, {
+      style: validCode ? 'currency' : 'decimal',
+      currency: validCode,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(numeric);
+  } catch {
+    // Fallback: plain fixed-point with the currency code prefix.
+    const fixed = numeric.toFixed(2);
+    return validCode ? `${validCode} ${fixed}` : fixed;
+  }
+}
+
+/**
+ * Redact values that look like secrets or unnecessary personal data before
+ * they are written into a generated document. Callers should still avoid
+ * passing such data, but this provides defence in depth (issue #954).
+ */
+export function redactSensitive(text: string | null | undefined): string {
+  if (text === null || text === undefined) return '';
+  return String(text)
+    // Long digit runs that resemble card numbers
+    .replace(/\b(?:\d[ -]?){13,19}\b/g, '[REDACTED]')
+    // Bearer tokens / API keys
+    .replace(/\b(?:sk|pk|rk)_[A-Za-z0-9]{8,}\b/g, '[REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}\b/gi, 'Bearer [REDACTED]')
+    // Email addresses
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED]');
 }
 
 /**
@@ -98,9 +167,144 @@ export class PdfBuilder {
   private _stream: string[] = [];  // content stream commands
   private _fonts = new Set<string>(['F1', 'F2', 'F3', 'F4']); // always include all Helvetica variants
 
+  // ── Streaming / pagination state (issue #981) ──────────────────────────────
+  // When streaming is enabled, completed pages are flushed into `_pages` and
+  // the active content stream is reset, so memory stays bounded by a single
+  // page's worth of commands rather than the whole document.
+  private _streaming = false;
+  private _pages: string[] = [];
+  private _cursorY = 0; // y from top of the current page
+
   // Add a content stream command
   private op(cmd: string) {
     this._stream.push(cmd);
+  }
+
+  // ── Bounded-memory streaming helpers ───────────────────────────────────────
+
+  /**
+   * Enable streaming mode. Subsequent drawing calls accumulate into a single
+   * page buffer; call `newPage()` (or the row helpers) to flush completed
+   * pages. `build()` assembles all flushed pages plus the active page.
+   */
+  enableStreaming(): this {
+    this._streaming = true;
+    this._cursorY = 0;
+    return this;
+  }
+
+  /** True when the builder is in streaming mode. */
+  get streaming(): boolean {
+    return this._streaming;
+  }
+
+  /** Current vertical cursor (points from top of the active page). */
+  get cursorY(): number {
+    return this._cursorY;
+  }
+
+  /** Set the vertical cursor (points from top of the active page). */
+  setCursorY(y: number): this {
+    this._cursorY = y;
+    return this;
+  }
+
+  /** Flush the active page buffer and begin a fresh page. */
+  newPage(): this {
+    if (this._stream.length > 0) {
+      this._pages.push(this._stream.join('\n'));
+      this._stream = [];
+    }
+    this._cursorY = 0;
+    return this;
+  }
+
+  /** Number of pages flushed so far (excludes the active page). */
+  get flushedPageCount(): number {
+    return this._pages.length;
+  }
+
+  /**
+   * Render one table row at the current cursor and advance it. If the row
+   * would fall below `bottomMargin`, a new page is started first and the
+   * header row (if provided) is re-rendered at the top of the new page.
+   *
+   * `cells` are drawn left-to-right starting at `x`; `colWidths` gives each
+   * column's width in points. Only the current row is held in memory.
+   */
+  tableRow(
+    cells: string[],
+    x: number,
+    colWidths: number[],
+    opts: {
+      rowHeight?: number;
+      size?: number;
+      bold?: boolean;
+      colour?: string;
+      bottomMargin?: number;
+      topMargin?: number;
+      header?: string[];
+    } = {},
+  ): this {
+    const rowHeight = opts.rowHeight ?? 16;
+    const size = opts.size ?? 9;
+    const bottomMargin = opts.bottomMargin ?? 60;
+    const topMargin = opts.topMargin ?? 60;
+
+    // Page break if this row would overflow the printable area.
+    if (this._cursorY + rowHeight > PdfBuilder.PAGE_HEIGHT - bottomMargin) {
+      this.newPage();
+      this._cursorY = topMargin;
+      if (opts.header) {
+        this.tableRow(opts.header, x, colWidths, {
+          ...opts,
+          header: undefined,
+          bold: true,
+          colour: '#374151',
+        });
+      }
+    }
+
+    let cx = x;
+    for (let i = 0; i < cells.length; i++) {
+      const w = colWidths[i] ?? 0;
+      this.text(cells[i] ?? '', cx, this._cursorY, {
+        size,
+        bold: opts.bold,
+        colour: opts.colour,
+      });
+      cx += w;
+    }
+    this._cursorY += rowHeight;
+    return this;
+  }
+
+  /**
+   * Iterate a (possibly lazy) row source, rendering each row with `tableRow`.
+   * Rows are consumed one at a time so arbitrarily large datasets can be
+   * exported without materialising the full table in memory.
+   */
+  async tableRows(
+    rows: Iterable<string[]> | AsyncIterable<string[]>,
+    x: number,
+    colWidths: number[],
+    opts: Parameters<PdfBuilder['tableRow']>[3] = {},
+  ): Promise<this> {
+    if (opts.header) {
+      this.tableRow(opts.header, x, colWidths, { ...opts, header: undefined, bold: true });
+    }
+
+    const isAsync = typeof (rows as AsyncIterable<string[]>)[Symbol.asyncIterator] === 'function';
+    if (isAsync) {
+      for await (const row of rows as AsyncIterable<string[]>) {
+        this.tableRow(row, x, colWidths, { ...opts, header: undefined });
+      }
+    } else {
+      for (const row of rows as Iterable<string[]>) {
+        this.tableRow(row, x, colWidths, { ...opts, header: undefined });
+      }
+    }
+    return this;
   }
 
   // ── Drawing primitives ─────────────────────────────────────────────────────
@@ -149,6 +353,13 @@ export class PdfBuilder {
     const align = opts.align ?? 'left';
     const width = opts.width ?? 0;
 
+    // Gracefully handle missing/optional text and guard against non-finite
+    // coordinates so a malformed field can never corrupt the content stream.
+    const safeContent = content === null || content === undefined ? '' : String(content);
+    const safeX = Number.isFinite(x) ? x : 0;
+    const safeY = Number.isFinite(yFromTop) ? yFromTop : 0;
+    if (safeContent.length === 0) return this;
+
     // Font selection: F1=Helvetica, F2=Helvetica-Bold, F3=Helvetica-Oblique, F4=Helvetica-BoldOblique
     let fontRef = 'F1';
     if (bold && italic) fontRef = 'F4';
@@ -158,20 +369,20 @@ export class PdfBuilder {
     const [r, g, b] = hexToRgb(colour);
 
     // Compute x offset for alignment
-    let xPos = x;
+    let xPos = safeX;
     if ((align === 'center' || align === 'right') && width > 0) {
-      const tw = measureText(content, size, bold);
-      if (align === 'center') xPos = x + (width - tw) / 2;
-      else xPos = x + width - tw;
+      const tw = measureText(safeContent, size, bold);
+      if (align === 'center') xPos = safeX + (width - tw) / 2;
+      else xPos = safeX + width - tw;
     }
 
-    const yPdf = PdfBuilder.PAGE_HEIGHT - yFromTop;
+    const yPdf = PdfBuilder.PAGE_HEIGHT - safeY;
 
     this.op('BT');
     this.op(`/${fontRef} ${size} Tf`);
     this.op(`${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} rg`);
     this.op(`${xPos.toFixed(2)} ${yPdf.toFixed(2)} Td`);
-    this.op(`(${pdfStr(content)}) Tj`);
+    this.op(`(${pdfStr(safeContent)}) Tj`);
     this.op('ET');
     return this;
   }
@@ -248,6 +459,98 @@ export class PdfBuilder {
     // ── Trailer
     emit('trailer');
     emit(`<< /Size ${offsets.length} /Root 1 0 R >>`);
+    emit('startxref');
+    emit(String(xrefPos));
+    emit('%%EOF');
+
+    return Buffer.from(lines.join('\n'), 'latin1');
+  }
+
+  /**
+   * Assemble a multi-page PDF from the flushed pages plus the active page.
+   * Only one page's commands are held in the active buffer at a time, so
+   * memory stays bounded regardless of total row count (issue #981).
+   */
+  buildMultiPage(): Buffer {
+    const pageBodies = [...this._pages];
+    if (this._stream.length > 0 || pageBodies.length === 0) {
+      pageBodies.push(this._stream.join('\n'));
+    }
+
+    const lines: string[] = [];
+    const offsets: number[] = [];
+    let pos = 0;
+
+    const emit = (s: string) => {
+      lines.push(s);
+      pos += Buffer.byteLength(s + '\n', 'latin1');
+    };
+
+    // Object numbering: 1=Catalog, 2=Pages, 3=Fonts, then per page:
+    //   page object = 4 + i*2, content object = 5 + i*2
+    const pageCount = pageBodies.length;
+    const pageObjNum = (i: number) => 4 + i * 2;
+    const contentObjNum = (i: number) => 5 + i * 2;
+    const totalObjects = 3 + pageCount * 2;
+
+    emit('%PDF-1.4');
+
+    offsets[1] = pos;
+    emit('1 0 obj');
+    emit('<< /Type /Catalog /Pages 2 0 R >>');
+    emit('endobj');
+
+    const kids = pageBodies.map((_, i) => `${pageObjNum(i)} 0 R`).join(' ');
+    offsets[2] = pos;
+    emit('2 0 obj');
+    emit(`<< /Type /Pages /Kids [${kids}] /Count ${pageCount} >>`);
+    emit('endobj');
+
+    const fontDict = [
+      '/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+      '/F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>',
+      '/F3 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>',
+      '/F4 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-BoldOblique /Encoding /WinAnsiEncoding >>',
+    ].join(' ');
+
+    offsets[3] = pos;
+    emit('3 0 obj');
+    emit(`<< ${fontDict} >>`);
+    emit('endobj');
+
+    for (let i = 0; i < pageCount; i++) {
+      const body = pageBodies[i];
+      const bodyBytes = Buffer.from(body, 'latin1');
+
+      offsets[contentObjNum(i)] = pos;
+      emit(`${contentObjNum(i)} 0 obj`);
+      emit(`<< /Length ${bodyBytes.length} >>`);
+      emit('stream');
+      lines.push(body);
+      pos += bodyBytes.length + 1;
+      emit('endstream');
+      emit('endobj');
+
+      offsets[pageObjNum(i)] = pos;
+      emit(`${pageObjNum(i)} 0 obj`);
+      emit(`<< /Type /Page /Parent 2 0 R`);
+      emit(`   /MediaBox [0 0 ${PdfBuilder.PAGE_WIDTH} ${PdfBuilder.PAGE_HEIGHT}]`);
+      emit(`   /Resources << /Font << ${fontDict} >> >>`);
+      emit(`   /Contents ${contentObjNum(i)} 0 R`);
+      emit('>>');
+      emit('endobj');
+    }
+
+    const xrefPos = pos;
+    emit('xref');
+    emit(`0 ${totalObjects + 1}`);
+    emit('0000000000 65535 f ');
+    for (let i = 1; i <= totalObjects; i++) {
+      emit((offsets[i] ?? 0).toString().padStart(10, '0') + ' 00000 n ');
+    }
+
+    emit('trailer');
+    emit(`<< /Size ${totalObjects + 1} /Root 1 0 R >>`);
     emit('startxref');
     emit(String(xrefPos));
     emit('%%EOF');

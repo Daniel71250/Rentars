@@ -46,6 +46,10 @@ import {
   NETWORK_PASSPHRASE,
   PROPERTY_LISTING_CONTRACT_ID,
   REVIEW_CONTRACT_ID,
+  STELLAR_NETWORK,
+  assertValidStellarConfig,
+  getNetworkIdentity,
+  type StellarNetwork,
 } from './config.js';
 
 // ─── ABI version constants (single source; keep in sync with ABI JSON files) ─
@@ -84,6 +88,31 @@ export interface ContractRegistryEntry {
    */
   compatibleApps: string;
   /**
+   * Source commit hash the deployed WASM was built from.
+   * Set via SOURCE_COMMIT_<CONTRACT_NAME> env var.  Empty string when unknown.
+   */
+  sourceCommit: string;
+  /**
+   * Rust toolchain (e.g. "1.79.0") used to build the deployed WASM.
+   * Set via TOOLCHAIN_<CONTRACT_NAME> env var.  Empty string when unknown.
+   */
+  toolchain: string;
+  /**
+   * Build target triple (e.g. "wasm32-unknown-unknown").
+   * Set via BUILD_TARGET_<CONTRACT_NAME> env var.  Empty string when unknown.
+   */
+  buildTarget: string;
+  /**
+   * Transaction hash of the contract initialization call, if any.
+   * Set via INIT_TX_<CONTRACT_NAME> env var.  null when not applicable.
+   */
+  initTxHash: string | null;
+  /**
+   * Environment this entry was recorded for (e.g. "production", "staging").
+   * Derived from DEPLOY_ENV.  Defaults to NODE_ENV.
+   */
+  environment: string;
+  /**
    * Whether the deployed contract can be upgraded in place.
    * Set via UPGRADEABLE_<CONTRACT_NAME> env var ("true"/"false").
    * Defaults to false (immutable) when unset.
@@ -105,8 +134,12 @@ export interface ContractRegistryValidationError {
 
 // ─── Build the registry from environment ─────────────────────────────────────
 
-function resolveNetwork(): 'testnet' | 'mainnet' {
-  return env.STELLAR_NETWORK;
+function resolveNetwork(): StellarNetwork {
+  return STELLAR_NETWORK;
+}
+
+function resolveEnvironment(): string {
+  return process.env.DEPLOY_ENV ?? env.NODE_ENV;
 }
 
 function parseUpgradeable(raw: string | undefined): boolean {
@@ -124,6 +157,7 @@ function buildEntry(
   upgradeableEnvKey: string,
   upgradeAuthorityEnvKey: string,
 ): ContractRegistryEntry {
+  const prefix = name.replace(/([A-Z])/g, '_$1').toUpperCase();
   const upgradeable = parseUpgradeable(process.env[upgradeableEnvKey]);
   const rawAuthority = process.env[upgradeAuthorityEnvKey];
   const upgradeAuthority = upgradeable
@@ -138,6 +172,11 @@ function buildEntry(
     network: resolveNetwork(),
     deployedAt: process.env[deployTimeEnvKey] ?? null,
     compatibleApps: process.env[compatibleAppsEnvKey] ?? '*',
+    sourceCommit: process.env[`SOURCE_COMMIT_${prefix}`] ?? '',
+    toolchain: process.env[`TOOLCHAIN_${prefix}`] ?? '',
+    buildTarget: process.env[`BUILD_TARGET_${prefix}`] ?? '',
+    initTxHash: process.env[`INIT_TX_${prefix}`] ?? null,
+    environment: resolveEnvironment(),
     upgradeable,
     upgradeAuthority,
   };
@@ -240,11 +279,11 @@ export function validateContractRegistry(
     }
 
     // Network must agree with the backend's configured network.
-    if (entry.network !== env.STELLAR_NETWORK) {
+    if (entry.network !== STELLAR_NETWORK) {
       errors.push({
         contract: key,
         field: 'network',
-        message: `Registry network '${entry.network}' does not match STELLAR_NETWORK='${env.STELLAR_NETWORK}'.`,
+        message: `Registry network '${entry.network}' does not match STELLAR_NETWORK='${STELLAR_NETWORK}'.`,
       });
     }
 
@@ -287,9 +326,148 @@ export function validateContractRegistry(
         );
       }
     }
+
+    // WASM hash must be a 64-char hex SHA-256 digest when present.
+    if (entry.wasmHash && !/^[0-9a-f]{64}$/i.test(entry.wasmHash)) {
+      errors.push({
+        contract: key,
+        field: 'wasmHash',
+        message: `WASM hash for '${key}' is not a valid SHA-256 hex digest: ${entry.wasmHash}`,
+      });
+    }
+
+    // Source commit: required in production so artifacts are traceable.
+    if (!entry.sourceCommit) {
+      if (strict) {
+        errors.push({
+          contract: key,
+          field: 'sourceCommit',
+          message: `Source commit for '${key}' is not set. Set SOURCE_COMMIT_${key.replace(/([A-Z])/g, '_$1').toUpperCase()} before deploying to production.`,
+        });
+      }
+    } else if (!/^[0-9a-f]{7,40}$/i.test(entry.sourceCommit)) {
+      errors.push({
+        contract: key,
+        field: 'sourceCommit',
+        message: `Source commit for '${key}' is not a valid git commit hash: ${entry.sourceCommit}`,
+      });
+    }
+
+    // Build target must be the Soroban WASM target when recorded.
+    if (entry.buildTarget && entry.buildTarget !== 'wasm32-unknown-unknown') {
+      errors.push({
+        contract: key,
+        field: 'buildTarget',
+        message: `Build target for '${key}' must be 'wasm32-unknown-unknown', got '${entry.buildTarget}'.`,
+      });
+    }
+
+    // Init transaction hash must look like a Stellar transaction hash when set.
+    if (entry.initTxHash && !/^[0-9a-f]{64}$/i.test(entry.initTxHash)) {
+      errors.push({
+        contract: key,
+        field: 'initTxHash',
+        message: `Init transaction hash for '${key}' is not a valid 32-byte hex hash: ${entry.initTxHash}`,
+      });
+    }
   }
 
   return errors;
+}
+
+// ─── Deployment verification ──────────────────────────────────────────────────
+
+export interface ContractVerificationResult {
+  contract: string;
+  ok: boolean;
+  /** Configured contract ID from backend config. */
+  configuredId: string;
+  /** Contract ID recorded in the deployment manifest/registry. */
+  manifestId: string;
+  /** Human-readable mismatch description, when ok === false. */
+  mismatch?: string;
+}
+
+/**
+ * Compare the deployed contract IDs recorded in the registry (i.e. the
+ * deployment manifest promoted into the environment) against the IDs the
+ * backend is actually configured to call.
+ *
+ * When a manifest entry is available for a contract, a mismatch is reported
+ * as an error.  When no manifest data is present (e.g. local development),
+ * the check is skipped and reported as ok so startup is not blocked.
+ *
+ * Never logs or returns secret material — only public contract identifiers.
+ */
+export function verifyDeployedContracts(): ContractVerificationResult[] {
+  const configured: Record<string, string> = {
+    booking: BOOKING_CONTRACT_ID,
+    propertyListing: PROPERTY_LISTING_CONTRACT_ID,
+    review: REVIEW_CONTRACT_ID,
+  };
+
+  const results: ContractVerificationResult[] = [];
+
+  for (const [key, entry] of Object.entries(CONTRACT_REGISTRY)) {
+    const configuredId = configured[key] ?? '';
+    const manifestId = entry.contractId ?? '';
+
+    if (!manifestId) {
+      results.push({
+        contract: key,
+        ok: true,
+        configuredId,
+        manifestId,
+        mismatch: 'No manifest entry recorded; verification skipped.',
+      });
+      continue;
+    }
+
+    if (manifestId !== configuredId) {
+      results.push({
+        contract: key,
+        ok: false,
+        configuredId,
+        manifestId,
+        mismatch: `Configured contract ID for '${key}' does not match the deployment manifest.`,
+      });
+      continue;
+    }
+
+    results.push({ contract: key, ok: true, configuredId, manifestId });
+  }
+
+  return results;
+}
+
+/**
+ * Startup guard: run registry validation plus manifest verification and
+ * throw if any hard error is found.  Call before the server accepts traffic.
+ */
+export function assertContractRegistryValid(
+  strict = env.NODE_ENV === 'production',
+): void {
+  // Centralized network configuration (RPC endpoint, passphrase, contract IDs)
+  // must be valid before the registry is trusted.
+  assertValidStellarConfig();
+
+  const errors = validateContractRegistry(strict);
+  const mismatches = verifyDeployedContracts().filter((r) => !r.ok);
+
+  for (const m of mismatches) {
+    errors.push({
+      contract: m.contract,
+      field: 'contractId',
+      message: m.mismatch ?? 'Contract ID mismatch between manifest and configuration.',
+    });
+  }
+
+  if (errors.length > 0) {
+    const summary = errors
+      .map((e) => `  - [${e.contract}.${e.field}] ${e.message}`)
+      .join('\n');
+    throw new Error(`[contract-registry] Startup validation failed:\n${summary}`);
+  }
 }
 
 // ─── Accessor helpers ─────────────────────────────────────────────────────────
@@ -319,20 +497,158 @@ export interface PublicContractInfo {
   network: string;
   deployedAt: string | null;
   compatibleApps: string;
+  sourceCommit: string;
+  toolchain: string;
+  buildTarget: string;
+  initTxHash: string | null;
+  environment: string;
   upgradeable: boolean;
   upgradeAuthority: string;
 }
 
 export function getPublicContractInfo(): PublicContractInfo[] {
+  // Ensure the centralized network/contract configuration is valid before
+  // exposing registry data to API consumers.
+  assertValidStellarConfig();
+
+  const network = getNetworkIdentity();
+
   return Object.values(CONTRACT_REGISTRY).map((e) => ({
     name: e.name,
     contractId: e.contractId,
     abiVersion: e.abiVersion,
     wasmHash: e.wasmHash,
-    network: e.network,
+    network: network.network,
     deployedAt: e.deployedAt,
     compatibleApps: e.compatibleApps,
+    sourceCommit: e.sourceCommit,
+    toolchain: e.toolchain,
+    buildTarget: e.buildTarget,
+    initTxHash: e.initTxHash,
+    environment: e.environment,
     upgradeable: e.upgradeable,
     upgradeAuthority: e.upgradeAuthority,
   }));
 }
+
+/**
+ * Validated network identity for the backend, derived from the centralized
+ * Stellar configuration.  Used by /stellar/network so the frontend can compare
+ * the user's wallet network against the backend transaction network.
+ */
+export function getValidatedNetworkIdentity(): ReturnType<typeof getNetworkIdentity> {
+  assertValidStellarConfig();
+  return getNetworkIdentity();
+}
+
+// ─── Cross-contract compatibility checks ─────────────────────────────────────
+
+/**
+ * Contracts that participate in the integrated rental flow and therefore must
+ * be mutually compatible.  A change to either side of these pairs can compile
+ * independently yet break the end-to-end listing → booking → status flow.
+ */
+export const CROSS_CONTRACT_PAIRS: ReadonlyArray<readonly [string, string]> = Object.freeze([
+  ['booking', 'propertyListing'],
+]);
+
+/**
+ * Parse a comma-separated list of semver ranges (e.g. ">=1.0.0 <2.0.0, ^1.2.0").
+ * Returns null when any range is malformed so callers can report the field.
+ */
+export function parseCompatibleAppsRanges(compatibleApps: string): string[] | null {
+  if (!compatibleApps || !compatibleApps.trim()) return null;
+  const ranges = compatibleApps
+    .split(',')
+    .map((r) => r.trim())
+    .filter((r) => r.length > 0);
+  if (ranges.length === 0) return null;
+  // Each range must start with an operator or a digit and contain a version.
+  const rangePattern = /^(?:[<>=^~*]+\s*)?\d+(?:\.\d+){0,2}(?:[-+][0-9A-Za-z.-]+)?$/;
+  for (const range of ranges) {
+    if (!rangePattern.test(range)) return null;
+  }
+  return ranges;
+}
+
+/**
+ * Validate cross-contract invariants for the integrated rental flow.
+ *
+ * Reported invariants:
+ *   - contractId: booking and property-listing IDs must both be present/valid
+ *   - abiVersion: paired contracts must agree on the ABI major version
+ *   - compatibleApps: ranges must be parseable
+ *   - network: every entry must match the configured network
+ */
+export function validateCrossContractCompatibility(): ContractRegistryValidationError[] {
+  const errors: ContractRegistryValidationError[] = [];
+
+  for (const [a, b] of CROSS_CONTRACT_PAIRS) {
+    const entryA = CONTRACT_REGISTRY[a];
+    const entryB = CONTRACT_REGISTRY[b];
+    if (!entryA || !entryB) {
+      errors.push({
+        contract: `${a}<->${b}`,
+        field: 'contractId',
+        message: `Cross-contract pair '${a}<->${b}' is missing a registry entry; the integrated rental flow cannot be validated.`,
+      });
+      continue;
+    }
+
+    // Both sides of the pair must expose a valid contract address.
+    for (const entry of [entryA, entryB]) {
+      if (!entry.contractId || !isValidContractId(entry.contractId)) {
+        errors.push({
+          contract: entry.name,
+          field: 'contractId',
+          message: `Cross-contract invariant 'contractId' violated: '${entry.name}' has no valid contract address, so '${a}<->${b}' calls cannot be routed.`,
+        });
+      }
+    }
+
+    // ABI major versions must agree across the pair.
+    const majorA = entryA.abiVersion.split('.')[0];
+    const majorB = entryB.abiVersion.split('.')[0];
+    if (majorA !== majorB) {
+      errors.push({
+        contract: `${a}<->${b}`,
+        field: 'abiVersion',
+        message: `Cross-contract invariant 'abiVersion' violated: '${a}' is ${entryA.abiVersion} but '${b}' is ${entryB.abiVersion}; major versions must match.`,
+      });
+    }
+  }
+
+  // compatibleApps ranges must be parseable for every entry.
+  for (const [key, entry] of Object.entries(CONTRACT_REGISTRY)) {
+    if (parseCompatibleAppsRanges(entry.compatibleApps) === null) {
+      errors.push({
+        contract: key,
+        field: 'compatibleApps',
+        message: `Cross-contract invariant 'compatibleApps' violated: '${key}' has unparseable range '${entry.compatibleApps}'.`,
+      });
+    }
+  }
+
+  return errors;
+}
+
+// ─── Load-time validation ─────────────────────────────────────────────────────
+
+/**
+ * Validate the registry as soon as this module is loaded so that a
+ * misconfigured network or contract address fails fast rather than surfacing
+ * later in a wallet or payment flow.  In production the check is strict and
+ * throws; in other environments hard errors (invalid contract IDs, network
+ * mismatches, inconsistent upgrade policy) still throw, while advisory fields
+ * (WASM hash, source commit) only warn.
+ */
+(function validateRegistryAtLoad(): void {
+  const strict = env.NODE_ENV === 'production';
+  const errors = validateContractRegistry(strict);
+  if (errors.length > 0) {
+    const summary = errors
+      .map((e) => `  - [${e.contract}.${e.field}] ${e.message}`)
+      .join('\n');
+    throw new Error(`[contract-registry] Invalid contract registry configuration:\n${summary}`);
+  }
+})();

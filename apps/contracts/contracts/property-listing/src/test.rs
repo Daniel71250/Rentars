@@ -20,32 +20,8 @@ mod tests {
     fn make_env() -> (Env, soroban_sdk::Address, soroban_sdk::Address) {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register_contract(None, PropertyListingContract);
-        let admin = Address::generate(&env);
-        let client = PropertyListingContractClient::new(&env, &contract_id);
-        client.initialize(&admin);
-        (env, contract_id, admin)
-    }
-
-    // ─── Initialization Tests ─────────────────────────────────────────────────
-
-    /// initialize sets the admin and allows subsequent mutations.
-    #[test]
-    fn test_initialize() {
-        let (env, cid, _admin) = make_env();
-        let client = PropertyListingContractClient::new(&env, &cid);
-        // Contract is functional after initialization — count starts at zero.
-        assert_eq!(client.listing_count(), 0);
-    }
-
-    /// Calling initialize a second time panics.
-    #[test]
-    #[should_panic(expected = "Already initialized")]
-    fn test_initialize_twice() {
-        let (env, cid, _admin) = make_env();
-        let client = PropertyListingContractClient::new(&env, &cid);
-        let second_admin = Address::generate(&env);
-        client.initialize(&second_admin);
+        let contract_id = env.register(PropertyListingContract, ());
+        (env, contract_id)
     }
 
     // ─── Happy Path Tests ────────────────────────────────────────────────────
@@ -204,10 +180,32 @@ mod tests {
         assert_eq!(listing.status, ListingStatus::Inactive);
     }
 
-    /// Owner can cycle through all status variants.
+    /// Owner can cycle through the documented valid transitions.
     #[test]
-    fn test_update_status_all_variants() {
-        let (env, cid, _admin) = make_env();
+    fn test_update_status_valid_cycle() {
+        let (env, cid) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Property"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        client.update_status(&owner, &id, &ListingStatus::Inactive);
+        assert_eq!(client.get_listing(&id).status, ListingStatus::Inactive);
+
+        client.update_status(&owner, &id, &ListingStatus::Active);
+        assert_eq!(client.get_listing(&id).status, ListingStatus::Active);
+    }
+
+    /// `Rented` can no longer be written through any entry point (Issue 1204).
+    #[test]
+    #[should_panic(expected = "Rented is not a settable status")]
+    fn test_update_status_rejects_rented() {
+        let (env, cid) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -219,62 +217,153 @@ mod tests {
         );
 
         client.update_status(&owner, &id, &ListingStatus::Rented);
-        assert_eq!(client.get_listing(&id).status, ListingStatus::Rented);
+    }
 
-        client.update_status(&owner, &id, &ListingStatus::Active);
+    /// A repeated (self) transition is rejected and leaves the status unchanged.
+    #[test]
+    fn test_update_status_repeated_transition_rejected_and_unchanged() {
+        let (env, cid) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Property"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        let result = client.try_update_status(&owner, &id, &ListingStatus::Active);
+        assert!(result.is_err());
         assert_eq!(client.get_listing(&id).status, ListingStatus::Active);
-
-        client.update_status(&owner, &id, &ListingStatus::Inactive);
-        assert_eq!(client.get_listing(&id).status, ListingStatus::Inactive);
     }
 
-    /// set_rented transitions an Active listing to Rented without owner auth.
+    /// Removed is terminal: no status change is accepted afterwards.
     #[test]
-    fn test_set_rented_success() {
-        let (env, cid, _admin) = make_env();
+    fn test_removed_listing_is_terminal() {
+        let (env, cid) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
         let id = client.create_listing(
             &owner,
-            &String::from_str(&env, "Beach House"),
+            &String::from_str(&env, "Property"),
             &String::from_str(&env, "desc"),
             &100_0000000_i128,
         );
+        client.remove_listing(&owner, &id);
 
-        client.set_rented(&id);
-
-        assert_eq!(client.get_listing(&id).status, ListingStatus::Rented);
+        assert!(client
+            .try_update_status(&owner, &id, &ListingStatus::Active)
+            .is_err());
+        assert!(client.try_unpause_listing(&owner, &id).is_err());
+        assert!(client.try_pause_listing(&owner, &id).is_err());
+        assert!(client
+            .try_update_listing(
+                &owner,
+                &id,
+                &String::from_str(&env, "Revived"),
+                &String::from_str(&env, "desc"),
+                &100_0000000_i128,
+            )
+            .is_err());
+        assert_eq!(client.get_listing(&id).status, ListingStatus::Removed);
     }
 
-    /// set_rented panics when the listing is not Active.
+    /// Exhaustively check the transition matrix over every (from, to) pair.
     #[test]
-    #[should_panic(expected = "Property is not available for booking")]
-    fn test_set_rented_not_active() {
-        let (env, cid, _admin) = make_env();
+    fn test_transition_matrix_exhaustive() {
+        use crate::is_allowed_transition;
+
+        let all = [
+            ListingStatus::Active,
+            ListingStatus::Inactive,
+            ListingStatus::Rented,
+            ListingStatus::Removed,
+        ];
+        let allowed = [
+            (ListingStatus::Active, ListingStatus::Inactive),
+            (ListingStatus::Inactive, ListingStatus::Active),
+            (ListingStatus::Rented, ListingStatus::Active),
+            (ListingStatus::Active, ListingStatus::Removed),
+            (ListingStatus::Inactive, ListingStatus::Removed),
+            (ListingStatus::Rented, ListingStatus::Removed),
+        ];
+        for from in all.iter() {
+            for to in all.iter() {
+                let expected = allowed.iter().any(|(f, t)| f == from && t == to);
+                assert_eq!(
+                    is_allowed_transition(from, to),
+                    expected,
+                    "transition {:?} -> {:?}",
+                    from,
+                    to
+                );
+            }
+        }
+    }
+
+    /// Titles longer than MAX_TITLE_LEN are rejected on create.
+    #[test]
+    #[should_panic(expected = "title exceeds maximum length")]
+    fn test_create_listing_rejects_oversized_title() {
+        let (env, cid) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
+        let title = String::from_bytes(&env, &[b'a'; 129]);
+        client.create_listing(&owner, &title, &String::from_str(&env, "desc"), &1_i128);
+    }
 
+    /// Descriptions longer than MAX_DESCRIPTION_LEN are rejected on update.
+    #[test]
+    #[should_panic(expected = "description exceeds maximum length")]
+    fn test_update_listing_rejects_oversized_description() {
+        let (env, cid) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
         let id = client.create_listing(
             &owner,
-            &String::from_str(&env, "Beach House"),
+            &String::from_str(&env, "Property"),
             &String::from_str(&env, "desc"),
             &100_0000000_i128,
         );
-
-        // Mark inactive first
-        client.update_status(&owner, &id, &ListingStatus::Inactive);
-        // Now set_rented must fail
-        client.set_rented(&id);
+        let desc = String::from_bytes(&env, &[b'a'; 513]);
+        client.update_listing(
+            &owner,
+            &id,
+            &String::from_str(&env, "Property"),
+            &desc,
+            &1_i128,
+        );
     }
 
-    /// set_rented panics when the listing does not exist.
+    /// Invalid metadata leaves stored listing unchanged (atomic rejection).
     #[test]
-    #[should_panic(expected = "Listing not found")]
-    fn test_set_rented_not_found() {
-        let (env, cid, _admin) = make_env();
+    fn test_invalid_update_leaves_storage_unchanged() {
+        let (env, cid) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
-        client.set_rented(&9999);
+        let owner = Address::generate(&env);
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Property"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+        let before = client.get_listing(&id);
+
+        assert!(client
+            .try_update_listing(
+                &owner,
+                &id,
+                &String::from_str(&env, "Property"),
+                &String::from_str(&env, "desc"),
+                &0_i128,
+            )
+            .is_err());
+
+        let after = client.get_listing(&id);
+        assert_eq!(before.price_per_night, after.price_per_night);
+        assert_eq!(before.title, after.title);
     }
 
     /// Multiple owners can each have their own listings independently.
@@ -726,7 +815,10 @@ mod tests {
         );
 
         // Both are stored independently with unique IDs
-        assert_ne!(id1, id2, "Duplicate content should still produce unique IDs");
+        assert_ne!(
+            id1, id2,
+            "Duplicate content should still produce unique IDs"
+        );
         assert_eq!(client.listing_count(), 2);
     }
 
@@ -937,7 +1029,11 @@ mod tests {
             // Short title, short description, typical price
             ("ab", "xy", 100_0000000),
             // 32-char hex-like title (simulates a data hash used as title)
-            ("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", "hash-based title", 50_0000000),
+            (
+                "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+                "hash-based title",
+                50_0000000,
+            ),
             // 64-char hex string (full SHA-256 hex length) as description
             (
                 "Property",
@@ -1213,10 +1309,10 @@ mod tests {
 
     /// Measure a closure's resource usage and emit the metric.
     fn measure<F: FnOnce()>(env: &Env, operation: &str, f: F) {
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
         f();
-        let cpu = env.budget().cpu_instruction_cost();
-        let mem = env.budget().memory_bytes_cost();
+        let cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let mem = env.cost_estimate().budget().memory_bytes_cost();
         emit_metric(operation, cpu, mem);
     }
 
@@ -1297,5 +1393,107 @@ mod tests {
         measure(&env, "update_listing_max_size", || {
             client.update_listing(&owner, &id, &title, &desc, &150_0000000_i128);
         });
+    }
+
+    // ─── Authorization & TTL invariants (Issues 1203, 1204) ───────────────────
+
+    /// Advance the test ledger sequence by `ledgers`.
+    fn advance_ledger(env: &Env, ledgers: u32) {
+        use soroban_sdk::testutils::Ledger;
+        let current = env.ledger().sequence();
+        env.ledger()
+            .set_sequence_number(current.saturating_add(ledgers));
+    }
+
+    /// Issue 1204: every owner-controlled mutation rejects a non-owner and leaves
+    /// the listing unchanged.
+    #[test]
+    fn test_every_mutation_rejects_non_owner() {
+        let (env, cid) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+        let forger = Address::generate(&env);
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Owned"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+        let before = client.get_listing(&id);
+
+        assert!(client
+            .try_update_listing(
+                &forger,
+                &id,
+                &String::from_str(&env, "Forged"),
+                &String::from_str(&env, "desc"),
+                &1_i128,
+            )
+            .is_err());
+        assert!(client
+            .try_update_status(&forger, &id, &ListingStatus::Inactive)
+            .is_err());
+        assert!(client.try_pause_listing(&forger, &id).is_err());
+        assert!(client.try_remove_listing(&forger, &id).is_err());
+
+        client.pause_listing(&owner, &id);
+        assert!(client.try_unpause_listing(&forger, &id).is_err());
+
+        let after = client.get_listing(&id);
+        assert_eq!(after.owner, before.owner);
+        assert_eq!(after.title, before.title);
+        assert_eq!(after.status, ListingStatus::Inactive);
+    }
+
+    /// Issue 1204: the listing contract rejects a non-positive price on every
+    /// write path, with the stored value unchanged.
+    #[test]
+    fn test_zero_and_negative_price_rejected_on_every_write() {
+        let (env, cid) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+        let title = String::from_str(&env, "Priced");
+        let desc = String::from_str(&env, "desc");
+
+        assert!(client
+            .try_create_listing(&owner, &title, &desc, &0_i128)
+            .is_err());
+        assert!(client
+            .try_create_listing(&owner, &title, &desc, &-1_i128)
+            .is_err());
+        assert_eq!(client.listing_count(), 0);
+
+        let id = client.create_listing(&owner, &title, &desc, &50_0000000_i128);
+        assert!(client
+            .try_update_listing(&owner, &id, &title, &desc, &0_i128)
+            .is_err());
+        assert_eq!(client.get_listing(&id).price_per_night, 50_0000000_i128);
+    }
+
+    /// Issue 1203: a listing that is read inside the threshold window survives a
+    /// full extension interval without any owner activity.
+    #[test]
+    fn test_dormant_listing_extended_on_read() {
+        use crate::{LEDGER_TARGET, LEDGER_THRESHOLD};
+        let (env, cid) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Dormant"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        let step = LEDGER_TARGET - LEDGER_THRESHOLD + 1_000;
+        advance_ledger(&env, step);
+        assert_eq!(client.get_listing(&id).id, id);
+        advance_ledger(&env, step);
+        assert_eq!(
+            client.get_listing(&id).id,
+            id,
+            "read must have extended the TTL"
+        );
+        assert_eq!(client.listing_count(), 1);
     }
 }

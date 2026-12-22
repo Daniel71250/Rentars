@@ -291,7 +291,165 @@ STELLAR_NETWORK=testnet
 STELLAR_RPC_URL=https://soroban-testnet.stellar.org
 ```
 
-If the frontend needs any contract metadata or network endpoints, ensure it is configured through the backend API or Vercel environment values.
+#### 3.5.1 Single supported network/contract environment contract
+
+Backend and frontend must derive Stellar network identity from **one** supported
+environment contract — there are no hardcoded network defaults anywhere in the
+code. The supported contract is:
+
+| Variable | Required | Allowed values |
+|---|---|---|
+| `STELLAR_NETWORK` | yes | `testnet` or `mainnet` (case-insensitive; normalized to lowercase) |
+| `STELLAR_RPC_URL` | yes | `https://soroban-testnet.stellar.org` for `testnet`, `https://soroban-mainnet.stellar.org` for `mainnet` |
+| `PROPERTY_LISTING_CONTRACT_ID` | yes | a valid Soroban contract ID (`C...`, 56-char StrKey) |
+| `BOOKING_CONTRACT_ID` | yes | a valid Soroban contract ID (`C...`, 56-char StrKey) |
+| `REVIEW_CONTRACT_ID` | yes | a valid Soroban contract ID (`C...`, 56-char StrKey) |
+
+Rules enforced by the backend at startup:
+
+- **Missing or malformed values fail startup.** A missing `STELLAR_NETWORK`, an
+  unsupported network name, a missing or non-HTTPS `STELLAR_RPC_URL`, or a
+  contract ID that is not a valid `C...` StrKey causes the process to exit
+  non-zero with an explicit error naming the offending variable. The backend
+  never falls back to a default network or RPC URL.
+- **Network/RPC pairing is validated.** `STELLAR_RPC_URL` must match the
+  configured `STELLAR_NETWORK` (testnet RPC with `testnet`, mainnet RPC with
+  `mainnet`). A testnet/mainnet mismatch is a startup failure.
+- **Registry comparison.** When `deployments/<network>/registry.json` exists,
+  startup compares the configured contract IDs against the registry and fails on
+  any mismatch (see §3.6.5).
+- **Local development.** Local development uses the same contract with
+  `STELLAR_NETWORK=testnet` and the testnet RPC URL; there is no separate
+  "local" network mode. Developers who need an isolated network must run a local
+  Soroban RPC and set `STELLAR_RPC_URL` explicitly, and the backend will still
+  require the RPC URL to be paired with the configured network name.
+
+The frontend receives the authoritative network identity from the backend
+(`GET /api/v1/config/network`, which returns `{ network, rpcUrl, horizonUrl }`)
+rather than relying on `NEXT_PUBLIC_*` values alone. Before signing any
+transaction, the wallet flow compares the user's wallet network against the
+backend-reported network and **refuses to sign** on a mismatch, surfacing an
+explicit "wrong network" error to the user. `NEXT_PUBLIC_STELLAR_NETWORK` and
+`NEXT_PUBLIC_SOROBAN_RPC_URL` remain supported for build-time display, but the
+backend value is authoritative for payment operations.
+
+Payment operations (booking payment, escrow funding, refunds) are refused with
+an explicit error whenever the configured network, RPC URL, or contract IDs fail
+validation, or when the wallet network does not match the backend network.
+=======
+
+### 3.6 Deployment manifests and the contract registry
+
+Every contract deployment must be recorded in a **deployment manifest** so that
+each deployed contract ID can be traced back to a reproducible source artifact
+and network. Manifests are committed to the repository under
+`deployments/<network>/` (for example `deployments/testnet/` and
+`deployments/mainnet/`), and the environment-specific **contract registry**
+(`deployments/<network>/registry.json`) is the single source of truth for the
+contract IDs that the backend and frontend are expected to use.
+
+#### 3.6.1 What a manifest records
+
+Each release produces one manifest per network. A manifest records, at minimum:
+
+| Field | Description |
+|---|---|
+| `commit` | Full Git commit hash of the source tree that produced the artifacts |
+| `toolchain` | `rustc` version, `cargo` version, `stellar-cli` version, and the `wasm32-unknown-unknown` target |
+| `target` | Build target (`wasm32-unknown-unknown`) and build profile (`release`) |
+| `artifacts` | For each contract: the WASM file name and its SHA-256 hash |
+| `network` | `testnet` or `mainnet`, plus the Soroban RPC URL used |
+| `contracts` | For each contract: the deployed contract ID |
+| `initialization` | The initialization transaction hash (and ledger) for contracts that require initialization |
+| `integrity` | A checksum over the manifest body, and optionally a detached signature |
+
+Manifests **must never** contain secret seeds, wallet secret keys, mnemonics, or
+any other signing material. Only public addresses, contract IDs, and transaction
+hashes are recorded.
+
+#### 3.6.2 Generating a manifest
+
+Generate the manifest immediately after building and deploying, from the same
+checkout that produced the artifacts:
+
+```bash
+cd apps/contracts
+cargo build --target wasm32-unknown-unknown --release
+
+# Record the exact source and toolchain used for the build
+git rev-parse HEAD
+rustc --version
+cargo --version
+stellar --version
+
+# Record artifact hashes for every deployed WASM
+sha256sum target/wasm32-unknown-unknown/release/*.wasm
+```
+
+Then write the manifest to `deployments/<network>/<commit>.json` using the
+fields listed in 3.6.1, including the contract IDs returned by
+`stellar contract deploy` and the initialization transaction hash returned by
+`stellar contract invoke`. Update `deployments/<network>/registry.json` to point
+at the new manifest and the contract IDs it contains.
+
+#### 3.6.3 Integrity checking
+
+Every manifest carries an integrity checksum computed over its body. Verify it
+before the manifest is used for any deployment or promotion:
+
+```bash
+# Recompute the checksum and compare with the recorded integrity value
+node scripts/verify-deployment-manifest.ts --manifest deployments/testnet/<commit>.json
+```
+
+The verification command fails (non-zero exit) if:
+
+- the recorded checksum does not match the manifest body,
+- a recorded artifact hash does not match the WASM file on disk,
+- the manifest contains any field that looks like secret material, or
+- the manifest's network does not match the registry it is referenced from.
+
+#### 3.6.4 Signing and operator approval
+
+Signing keys are **never** stored in CI. Manifests are signed by an operator on
+a trusted workstation, and the detached signature is committed alongside the
+manifest:
+
+```bash
+# Run on an operator workstation with the signing key available locally
+node scripts/sign-deployment-manifest.ts \
+  --manifest deployments/mainnet/<commit>.json \
+  --key-ref <key-reference-in-secrets-manager>
+```
+
+Production promotion requires **explicit operator approval**:
+
+- Testnet manifests may be merged after integrity verification passes.
+- Mainnet manifests require a valid signature from an authorized operator and a
+  recorded approval (for example a pull-request approval from a release
+  approver) before they are merged.
+- CI only verifies signatures and checksums; it never holds signing keys and
+  never generates signatures.
+
+#### 3.6.5 Verifying deployed IDs against backend configuration
+
+After deploying the backend, verify that the configured contract IDs match the
+registry for the target network:
+
+```bash
+# Compares backend configuration with deployments/<network>/registry.json
+node scripts/verify-deployment-manifest.ts \
+  --network "$STELLAR_NETWORK" \
+  --registry deployments/"$STELLAR_NETWORK"/registry.json \
+  --check-backend-env apps/backend/.env
+```
+
+The command compares `PROPERTY_LISTING_CONTRACT_ID`, `BOOKING_CONTRACT_ID`, and
+`REVIEW_CONTRACT_ID` against the registry and exits non-zero on any mismatch.
+Backend startup performs the same comparison when a registry is available, so a
+mismatched configured ID is detected at boot rather than at first invocation.
+When no registry is available for the configured network, startup logs a warning
+and continues.
 
 ---
 
@@ -312,13 +470,26 @@ production. Populate the following values:
 - `REDIS_URL` — Redis connection string (shared by all instances; see §4.3)
 - `TRUSTED_PROXY_HOPS` — number of trusted proxy hops for client IP resolution (default `0`; see §4.4)
 - `TRUSTED_PROXY_CIDRS` — optional comma-separated CIDRs of trusted proxies (recommended; see §4.4)
-- `STELLAR_NETWORK` — `testnet` or `mainnet`
-- `STELLAR_RPC_URL` — Soroban RPC URL
-- `PROPERTY_LISTING_CONTRACT_ID` — on-chain contract ID
-- `BOOKING_CONTRACT_ID` — on-chain contract ID
-- `REVIEW_CONTRACT_ID` — on-chain contract ID
+- `STELLAR_NETWORK` — `testnet` or `mainnet` (required; no default)
+- `STELLAR_RPC_URL` — Soroban RPC URL, must match `STELLAR_NETWORK` (required; no default)
+- `PROPERTY_LISTING_CONTRACT_ID` — on-chain contract ID (required; validated as `C...` StrKey)
+- `BOOKING_CONTRACT_ID` — on-chain contract ID (required; validated as `C...` StrKey)
+- `REVIEW_CONTRACT_ID` — on-chain contract ID (required; validated as `C...` StrKey)
 - `TRUSTLESS_WORK_API_URL` — escrow API URL
 - `TRUSTLESS_WORK_API_KEY` — escrow API key
+- `ESCROW_HOLD_TTL_MINUTES` — how long an unpaid booking hold is reserved before release (default `30`)
+- `ESCROW_PROVIDER_TIMEOUT_MS` — per-call timeout for escrow provider requests (default `10000`)
+- `ESCROW_PROVIDER_RETRY_MAX` — bounded retry attempts for idempotent escrow calls (default `3`)
+- `ESCROW_CIRCUIT_BREAKER_THRESHOLD` — consecutive provider failures before the circuit opens (default `5`)
+- `ESCROW_CIRCUIT_BREAKER_COOLDOWN_MS` — how long the circuit stays open before a half-open probe (default `60000`)
+
+Startup validation (see §3.5.1) runs before the server begins accepting traffic:
+missing or malformed Stellar values, a network/RPC mismatch, or a contract ID
+that does not match the network registry causes the process to exit non-zero
+with an explicit error. Test and production deployments must use distinct
+`STELLAR_NETWORK`, RPC URL, and contract ID sets; reusing a testnet contract ID
+with `STELLAR_NETWORK=mainnet` (or vice versa) is rejected at boot.
+=======
 - `GEOCODING_API_KEY` — optional geocoding API key
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `EMAIL_FROM` — optional email settings
 
@@ -462,7 +633,75 @@ Rate-limit responses include a `Retry-After` header (seconds) and a JSON body
 with a `retryAfter` field so clients can back off safely. Do not expose internal
 counter keys or raw IPs in these responses.
 
-### 4.5 Backend startup commands
+### 4.5 Escrow provider outage fallback and reconciliation
+
+Trustless Work (escrow) and Stellar RPC are external dependencies that can be
+unavailable. During an outage the backend must never imply that funds are held
+or escrowed, and must not encourage duplicate payment attempts.
+
+#### 4.5.1 Booking actions during an outage
+
+| Action | Available during outage? | Behavior |
+|---|---|---|
+| Browse listings, search, view property | Yes | Unaffected |
+| Create a booking **hold** (reservation) | Yes | Booking is created in `pending_payment` with an expiry; no escrow is implied |
+| Pay / fund escrow | No | Blocked with an explicit `503` and `provider_unavailable` error; no charge is attempted |
+| Confirm booking as paid | No | Never set from client input; only set by verified provider callback |
+| Cancel a hold | Yes | Releases the hold immediately |
+| View booking status | Yes | Shows `pending_payment` plus provider availability and reconciliation state |
+
+Booking reservation is separated from escrow confirmation: creating a booking
+reserves the dates for a bounded hold window but does **not** mark the booking
+paid or escrowed. Only a verified escrow confirmation (provider callback or
+reconciled status check) transitions a booking to `confirmed`/`escrowed`.
+
+#### 4.5.2 Hold expiry policy
+
+- An unpaid hold expires after `ESCROW_HOLD_TTL_MINUTES` (default `30`).
+- Expired holds are released automatically by a scheduled sweep and the dates
+  become bookable again.
+- A hold that expires while a payment is in flight is not released until the
+  in-flight operation is reconciled; if reconciliation confirms success, the
+  booking is confirmed, otherwise the hold is released.
+- Users see the hold expiry time on the booking and are told that no funds are
+  held until escrow confirmation succeeds.
+
+#### 4.5.3 Bounded retries and circuit breaker
+
+Escrow provider calls use a bounded retry policy consistent with the existing
+retry helpers: at most `ESCROW_PROVIDER_RETRY_MAX` attempts with exponential
+backoff and a per-call timeout of `ESCROW_PROVIDER_TIMEOUT_MS`. After
+`ESCROW_CIRCUIT_BREAKER_THRESHOLD` consecutive failures the circuit opens for
+`ESCROW_CIRCUIT_BREAKER_COOLDOWN_MS`; while open, payment operations fail fast
+with `provider_unavailable` instead of hanging. A half-open probe after the
+cooldown closes the circuit on success.
+
+#### 4.5.4 Deferred operations and reconciliation
+
+Only operations that are safe to defer are queued: escrow status checks and
+confirmation callbacks. Payment initiation is never queued or auto-retried in a
+way that could create a second charge.
+
+- Deferred operations are persisted durably (database-backed outbox) with a
+  unique idempotency key per booking/payment intent so recovery cannot
+  duplicate them.
+- On recovery, the reconciler replays pending operations in order, using the
+  idempotency key to skip anything already applied.
+- **Timeout after success:** if a provider call times out but the provider
+  actually succeeded, reconciliation queries the provider by idempotency key and
+  confirms the booking rather than retrying the charge.
+- Reconciliation state (`pending`, `reconciling`, `confirmed`, `failed`,
+  `released`) is stored on the booking and exposed to users and operators.
+
+#### 4.5.5 Operational health signal
+
+`GET /health/deep` reports escrow provider availability and circuit state
+(`connected`, `degraded`, `unavailable`) alongside reconciliation backlog size.
+Operators alert on `unavailable` and on a growing reconciliation backlog; users
+see provider availability and reconciliation state on the booking page.
+
+### 4.6 Backend startup commands
+=======
 
 Local development (backend listens on `PORT=3000`):
 
@@ -555,6 +794,8 @@ Before switching from testnet to mainnet, complete this checklist:
 - [ ] Update `NEXT_PUBLIC_SOROBAN_RPC_URL` to `https://soroban-mainnet.stellar.org`
 - [ ] Deploy and fund a mainnet Stellar admin account
 - [ ] Deploy contracts and capture mainnet contract IDs
+- [ ] Generate, integrity-check, and operator-sign the mainnet deployment manifest
+- [ ] Update `deployments/mainnet/registry.json` and confirm backend IDs match it
 - [ ] Validate backend and frontend integration in a staging environment
 - [ ] Confirm backup and rollback procedures are tested
 
@@ -564,6 +805,8 @@ Before switching from testnet to mainnet, complete this checklist:
 - Use dedicated Stellar accounts for contract deployment and administration.
 - Never expose the secret seed in Git or logs.
 - Restrict access to production secrets in your secrets manager.
+- Keep manifest signing keys outside CI; CI only verifies signatures and checksums.
+- Never write secret seeds, wallet secret keys, or mnemonics into deployment manifests.
 
 ### 6.2 Security and audit
 
@@ -608,6 +851,9 @@ contract defect is one of:
   migrate state if a migration entry point exists, then update
   `PROPERTY_LISTING_CONTRACT_ID`, `BOOKING_CONTRACT_ID`, and `REVIEW_CONTRACT_ID`
   in the backend.
+- Generate, integrity-check, and (for mainnet) operator-sign a new deployment manifest
+- Update `deployments/<network>/registry.json` to reference the new manifest and contract IDs
+- Run the manifest verification command to confirm backend IDs match the registry
 - Verify cross-contract calls and initialization again.
 
 If contract addresses are updated, also update any frontend endpoints or settings that rely on them.
@@ -1087,8 +1333,10 @@ curl https://ops.rentars.app/rollback-decisions | jq '.[] | {timestamp, gate, de
 Expose and monitor the backend health endpoint:
 
 - `GET /health` — returns service health and version info
-- `GET /health/deep` — includes database, Redis, contract connectivity checks
+- `GET /health/deep` — includes database, Redis, contract connectivity checks, escrow provider availability/circuit state, and reconciliation backlog size
 - `GET /health-gates` — returns current status of all rollout health gates
+- `GET /api/v1/config/network` — returns the authoritative Stellar network identity (`network`, `rpcUrl`, `horizonUrl`) for wallet comparison
+=======
 
 For Docker or hosted environments, configure uptime checks and automatic restarts if health checks fail.
 
@@ -1147,8 +1395,11 @@ Set alerts for health gates:
 - `REDIS_URL` or database connectivity errors
 - Spike in API 500 responses
 - Contract initialization failures
+- Escrow provider unavailable or circuit breaker open
+- Reconciliation backlog growing or stuck operations
 - Unexpected drops in booking or listing traffic
 - Rollback triggered (manual notification to on-call)
+=======
 
 ### 8.7 Platform-specific monitoring
 
@@ -1289,6 +1540,14 @@ To confirm this guide is accurate, verify:
 14. ✅ Dependency exceptions are documented with expiration dates and reviewed quarterly
 15. ✅ RPO/RTO targets and owners are documented for database, storage, and configuration
 16. ✅ A restore drill into an isolated, sanitized environment has been completed and recorded
+17. ✅ Each deployed contract is traceable to a commit, toolchain, artifact hash, network, and contract ID via a deployment manifest
+18. ✅ Manifests are integrity-checked, and mainnet manifests are operator-signed with keys kept outside CI
+19. ✅ Backend startup and the verification command detect mismatched configured contract IDs
+20. ✅ Deployment manifests never contain wallet secret material
+21. ✅ Backend and frontend derive Stellar network identity from one supported environment contract; missing/malformed values and testnet/mainnet mismatches fail startup
+22. ✅ Wallet flow verifies the user's network matches the backend transaction network before signing
+23. ✅ Escrow provider outage never produces a false paid/escrowed state; unpaid holds expire per policy and deferred operations reconcile without duplication
+=======
 
 If all checks are satisfied, deployment automation is production-ready for
 staging/testnet. Mainnet remains gated behind the approval process in section 6

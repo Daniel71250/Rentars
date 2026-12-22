@@ -92,20 +92,79 @@ const envSchema = z.object({
   // passphrase, RPC endpoint and contract IDs.  The passphrase is derived
   // from this value (never supplied free-form) so a mismatched passphrase
   // cannot be configured by accident.
+  //
+  // There is deliberately NO silent default: a deployment that forgets to
+  // declare its network must fail startup rather than quietly running
+  // against testnet.  Local development may opt into the testnet default by
+  // setting STELLAR_ALLOW_LOCAL_DEFAULTS=true (rejected in production).
   STELLAR_NETWORK: z
-    .enum(['testnet', 'mainnet'])
-    .default('testnet'),
+    .enum(['testnet', 'mainnet'], {
+      errorMap: () => ({ message: "STELLAR_NETWORK must be 'testnet' or 'mainnet'" }),
+    })
+    .optional(),
+
+  // Explicit opt-in for local development defaults (testnet network + public
+  // testnet RPC).  Never permitted in production.
+  STELLAR_ALLOW_LOCAL_DEFAULTS: z
+    .string()
+    .default('false')
+    .transform((v) => v === 'true'),
 
   // Optional override of the default RPC endpoint for the active network.
   // When unset, the network's canonical public RPC URL is used.
-  STELLAR_RPC_URL: z.string().url().optional(),
+  STELLAR_RPC_URL: z
+    .string()
+    .url('STELLAR_RPC_URL must be a valid URL')
+    .refine(
+      (v) => v.startsWith('https://') || v.startsWith('http://localhost') || v.startsWith('http://127.0.0.1'),
+      'STELLAR_RPC_URL must use https:// (http:// is only allowed for localhost)',
+    )
+    .optional(),
 
   // Optional explicit network passphrase.  When provided it MUST match the
   // passphrase derived from STELLAR_NETWORK, otherwise startup fails.
   STELLAR_NETWORK_PASSPHRASE: z.string().optional(),
 
-  PROPERTY_LISTING_CONTRACT_ID: z.string().optional(),
-  BOOKING_CONTRACT_ID: z.string().optional(),
+  // Soroban contract IDs.  Validated as Stellar contract (C...) addresses so
+  // a truncated or malformed ID fails startup instead of producing failed
+  // on-chain calls.
+  PROPERTY_LISTING_CONTRACT_ID: z
+    .string()
+    .regex(/^C[A-Z2-7]{55}$/, 'PROPERTY_LISTING_CONTRACT_ID must be a valid Stellar contract ID (C…, 56 chars)')
+    .optional(),
+  BOOKING_CONTRACT_ID: z
+    .string()
+    .regex(/^C[A-Z2-7]{55}$/, 'BOOKING_CONTRACT_ID must be a valid Stellar contract ID (C…, 56 chars)')
+    .optional(),
+
+  // ── Contract deployment manifest verification ─────────────────────────────
+  // Path or URL to the integrity-checked deployment manifest produced by the
+  // release pipeline.  The manifest records commit hash, toolchain, target,
+  // artifact hash, network, contract IDs and initialization transaction for
+  // each deployed contract.  It must never contain wallet secret material.
+  CONTRACT_MANIFEST_PATH: z.string().optional(),
+  CONTRACT_MANIFEST_URL: z.string().url().optional(),
+
+  // Network the manifest is expected to describe.  When set, startup
+  // verification fails if the manifest's network disagrees.
+  CONTRACT_MANIFEST_NETWORK: z
+    .enum(['testnet', 'mainnet'])
+    .optional(),
+
+  // Set to "true" to verify configured contract IDs against the deployment
+  // manifest at startup.  Verification is skipped (with a warning) when no
+  // manifest source is configured.
+  CONTRACT_MANIFEST_VERIFY: z
+    .string()
+    .default('false')
+    .transform((v) => v === 'true'),
+
+  // Optional detached signature (hex) over the manifest digest.  Signing keys
+  // live outside CI; only the public verification material is configured here.
+  CONTRACT_MANIFEST_SIGNATURE: z
+    .string()
+    .regex(/^[0-9a-fA-F]+$/, 'CONTRACT_MANIFEST_SIGNATURE must be a hex string')
+    .optional(),
 
   // ── Stellar transaction confirmation ──────────────────────────────────────
   // Bounded polling/backoff for ledger confirmation.  A timeout here is
@@ -141,6 +200,150 @@ const envSchema = z.object({
   // ── Trustless Work (escrow) ────────────────────────────────────────────────
   TRUSTLESS_WORK_API_URL: z.string().url().optional(),
   TRUSTLESS_WORK_API_KEY: z.string().optional(),
+
+  // ── Escrow state ownership / evidence ─────────────────────────────────────
+  // Escrow transitions to terminal states (released / refunded) require
+  // authenticated, verified on-chain event evidence.  When "true" (default)
+  // any transition lacking verified evidence is rejected.
+  ESCROW_REQUIRE_VERIFIED_EVENTS: z
+    .string()
+    .default('true')
+    .transform((v) => v === 'true'),
+
+  // Maximum age (in seconds) of an on-chain event accepted as evidence for a
+  // terminal escrow transition.  Guards against replaying stale events.
+  ESCROW_EVENT_MAX_AGE_SECONDS: z
+    .string()
+    .default('86400')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('ESCROW_EVENT_MAX_AGE_SECONDS must be a positive integer');
+      return n;
+    }),
+
+  // Number of ledgers within which a previously consumed event ID is treated
+  // as a replay attempt.  Default: 120 ledgers (~10 minutes on Stellar).
+  ESCROW_EVENT_REPLAY_WINDOW_LEDGERS: z
+    .string()
+    .default('120')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('ESCROW_EVENT_REPLAY_WINDOW_LEDGERS must be a positive integer');
+      return n;
+    }),
+
+  // When "true", on-chain / provider state disagreement is surfaced as an
+  // alert and blocks silent resolution.  Default: true.
+  ESCROW_SURFACE_STATE_MISMATCH: z
+    .string()
+    .default('true')
+    .transform((v) => v === 'true'),
+
+  // ── Exchange rates ────────────────────────────────────────────────────────
+  // Maximum age (in seconds) of a cached exchange rate that is still
+  // considered "fresh" for payment-critical quote creation.  Quotes must
+  // never be created from a rate older than this threshold.
+  EXCHANGE_RATE_MAX_AGE_SECONDS: z
+    .string()
+    .default('300')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('EXCHANGE_RATE_MAX_AGE_SECONDS must be a positive integer');
+      return n;
+    }),
+
+  // Maximum age (in seconds) of a cached exchange rate that may still be
+  // served for display-only conversions.  Rates older than this are treated
+  // as unavailable.  Must be >= EXCHANGE_RATE_MAX_AGE_SECONDS.
+  EXCHANGE_RATE_DISPLAY_MAX_AGE_SECONDS: z
+    .string()
+    .default('3600')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('EXCHANGE_RATE_DISPLAY_MAX_AGE_SECONDS must be a positive integer');
+      return n;
+    }),
+
+  // Policy for display-only conversions when the provider is unavailable or
+  // the cached rate is stale: "indicative" (serve the stale rate, clearly
+  // labelled as indicative) or "unavailable" (return no rate).
+  EXCHANGE_RATE_STALE_FALLBACK: z
+    .enum(['indicative', 'unavailable'])
+    .default('indicative'),
+
+  // Per-request timeout (in milliseconds) for exchange-rate provider calls.
+  EXCHANGE_RATE_PROVIDER_TIMEOUT_MS: z
+    .string()
+    .default('5000')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('EXCHANGE_RATE_PROVIDER_TIMEOUT_MS must be a positive integer');
+      return n;
+    }),
+
+  // ── Reconciliation worker ─────────────────────────────────────────────────
+  // Interval (in milliseconds) between reconciliation worker sweeps.
+  RECONCILIATION_INTERVAL_MS: z
+    .string()
+    .default('30000')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('RECONCILIATION_INTERVAL_MS must be a positive integer');
+      return n;
+    }),
+
+  // Maximum number of events processed per reconciliation sweep.
+  RECONCILIATION_BATCH_SIZE: z
+    .string()
+    .default('100')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('RECONCILIATION_BATCH_SIZE must be a positive integer');
+      return n;
+    }),
+
+  // Maximum number of retry attempts for a transiently failing reconciliation
+  // event before it is escalated to the operator review queue.
+  RECONCILIATION_MAX_RETRIES: z
+    .string()
+    .default('5')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('RECONCILIATION_MAX_RETRIES must be a positive integer');
+      return n;
+    }),
+
+  // Base delay (in milliseconds) for exponential backoff between retries.
+  RECONCILIATION_RETRY_BASE_DELAY_MS: z
+    .string()
+    .default('1000')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('RECONCILIATION_RETRY_BASE_DELAY_MS must be a positive integer');
+      return n;
+    }),
+
+  // Maximum delay (in milliseconds) between retries.  Must be >= base delay.
+  RECONCILIATION_RETRY_MAX_DELAY_MS: z
+    .string()
+    .default('60000')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('RECONCILIATION_RETRY_MAX_DELAY_MS must be a positive integer');
+      return n;
+    }),
+
+  // ── Payment receipts ──────────────────────────────────────────────────────
+  // Lifetime (in seconds) of signed receipt download URLs.  Kept short so
+  // leaked links expire quickly.
+  RECEIPT_SIGNED_URL_TTL_SECONDS: z
+    .string()
+    .default('300')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('RECEIPT_SIGNED_URL_TTL_SECONDS must be a positive integer');
+      return n;
+    }),
 
   // ── Geocoding ─────────────────────────────────────────────────────────────
   GEOCODING_API_KEY: z.string().optional(),
@@ -404,11 +607,57 @@ const envSchema = z.object({
       return n;
     }),
 }).superRefine((value, ctx) => {
+  // ── Deployment manifest guards ────────────────────────────────────────────
+  // Verification needs a manifest source; fail fast rather than silently
+  // skipping integrity checks in production.
+  if (value.CONTRACT_MANIFEST_VERIFY && !value.CONTRACT_MANIFEST_PATH && !value.CONTRACT_MANIFEST_URL) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['CONTRACT_MANIFEST_VERIFY'],
+      message: 'CONTRACT_MANIFEST_VERIFY requires CONTRACT_MANIFEST_PATH or CONTRACT_MANIFEST_URL',
+    });
+  }
+
+  // A signature without a manifest to verify is meaningless.
+  if (value.CONTRACT_MANIFEST_SIGNATURE && !value.CONTRACT_MANIFEST_PATH && !value.CONTRACT_MANIFEST_URL) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['CONTRACT_MANIFEST_SIGNATURE'],
+      message: 'CONTRACT_MANIFEST_SIGNATURE requires CONTRACT_MANIFEST_PATH or CONTRACT_MANIFEST_URL',
+    });
+  }
+
   // ── Stellar network consistency ─────────────────────────────────────────
+  // STELLAR_NETWORK has no silent default.  Local development may opt into
+  // the testnet default explicitly; every other environment must declare it.
+  if (value.STELLAR_NETWORK === undefined) {
+    if (value.STELLAR_ALLOW_LOCAL_DEFAULTS && value.NODE_ENV !== 'production') {
+      // Resolved to testnet below via resolveStellarNetwork().
+    } else {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['STELLAR_NETWORK'],
+        message:
+          'STELLAR_NETWORK is required (set it to "testnet" or "mainnet"; ' +
+          'local development may opt into the testnet default with STELLAR_ALLOW_LOCAL_DEFAULTS=true)',
+      });
+    }
+  }
+
+  if (value.STELLAR_ALLOW_LOCAL_DEFAULTS && value.NODE_ENV === 'production') {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['STELLAR_ALLOW_LOCAL_DEFAULTS'],
+      message: 'STELLAR_ALLOW_LOCAL_DEFAULTS must not be enabled in production',
+    });
+  }
+
+  const activeNetwork = value.STELLAR_NETWORK ?? 'testnet';
+
   // The passphrase is derived from STELLAR_NETWORK.  If an explicit
   // passphrase is supplied it must agree, so a mainnet/testnet mismatch is
   // rejected at startup rather than producing unusable transactions.
-  const derivedPassphrase = STELLAR_NETWORK_PASSPHRASES[value.STELLAR_NETWORK];
+  const derivedPassphrase = STELLAR_NETWORK_PASSPHRASES[activeNetwork];
   if (
     value.STELLAR_NETWORK_PASSPHRASE !== undefined &&
     value.STELLAR_NETWORK_PASSPHRASE !== derivedPassphrase
@@ -417,8 +666,18 @@ const envSchema = z.object({
       code: z.ZodIssueCode.custom,
       path: ['STELLAR_NETWORK_PASSPHRASE'],
       message:
-        `STELLAR_NETWORK_PASSPHRASE does not match STELLAR_NETWORK='${value.STELLAR_NETWORK}' ` +
+        `STELLAR_NETWORK_PASSPHRASE does not match STELLAR_NETWORK='${activeNetwork}' ` +
         `(expected '${derivedPassphrase}')`,
+    });
+  }
+
+  // A manifest describing a different network than the active one is a
+  // deployment misconfiguration, regardless of NODE_ENV.
+  if (value.CONTRACT_MANIFEST_NETWORK && value.CONTRACT_MANIFEST_NETWORK !== activeNetwork) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['CONTRACT_MANIFEST_NETWORK'],
+      message: `CONTRACT_MANIFEST_NETWORK ('${value.CONTRACT_MANIFEST_NETWORK}') must match STELLAR_NETWORK ('${activeNetwork}')`,
     });
   }
 
@@ -431,9 +690,64 @@ const envSchema = z.object({
     });
   }
 
+  // Display-only rate freshness must be at least as permissive as the
+  // payment-critical threshold, otherwise fresh quotes could never be served.
+  if (value.EXCHANGE_RATE_DISPLAY_MAX_AGE_SECONDS < value.EXCHANGE_RATE_MAX_AGE_SECONDS) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['EXCHANGE_RATE_DISPLAY_MAX_AGE_SECONDS'],
+      message: 'EXCHANGE_RATE_DISPLAY_MAX_AGE_SECONDS must be >= EXCHANGE_RATE_MAX_AGE_SECONDS',
+    });
+  }
+
+  // Reconciliation retry backoff must be bounded and monotonic.
+  if (value.RECONCILIATION_RETRY_MAX_DELAY_MS < value.RECONCILIATION_RETRY_BASE_DELAY_MS) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['RECONCILIATION_RETRY_MAX_DELAY_MS'],
+      message: 'RECONCILIATION_RETRY_MAX_DELAY_MS must be >= RECONCILIATION_RETRY_BASE_DELAY_MS',
+    });
+  }
+
   // Production must name its browser origins explicitly. The development default
   // (localhost) must never become the production allowlist by omission.
   if (value.NODE_ENV !== 'production') return;
+
+  // Production must verify contract IDs against a manifest when one is
+  // configured, and must never run with escrow evidence checks disabled.
+  if (!value.ESCROW_REQUIRE_VERIFIED_EVENTS) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['ESCROW_REQUIRE_VERIFIED_EVENTS'],
+      message: 'ESCROW_REQUIRE_VERIFIED_EVENTS must not be disabled in production',
+    });
+  }
+
+  if (!value.ESCROW_SURFACE_STATE_MISMATCH) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['ESCROW_SURFACE_STATE_MISMATCH'],
+      message: 'ESCROW_SURFACE_STATE_MISMATCH must not be disabled in production',
+    });
+  }
+
+  // Production must declare the contract IDs it operates with — a missing ID
+  // would otherwise surface as a runtime failure on the first payment.
+  if (!value.PROPERTY_LISTING_CONTRACT_ID) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['PROPERTY_LISTING_CONTRACT_ID'],
+      message: 'PROPERTY_LISTING_CONTRACT_ID is required in production',
+    });
+  }
+
+  if (!value.BOOKING_CONTRACT_ID) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['BOOKING_CONTRACT_ID'],
+      message: 'BOOKING_CONTRACT_ID is required in production',
+    });
+  }
 
   if (!process.env.CORS_ORIGIN?.trim()) {
     ctx.addIssue({
@@ -548,10 +862,28 @@ export interface StellarNetworkConfig {
   };
 }
 
+/**
+ * Resolve the active network.  Validation guarantees STELLAR_NETWORK is set
+ * unless local defaults were explicitly opted into outside production.
+ */
+export function resolveStellarNetwork(
+  network: StellarNetwork | undefined,
+  allowLocalDefaults: boolean,
+): StellarNetwork {
+  if (network) return network;
+  if (allowLocalDefaults) return 'testnet';
+  throw new Error('STELLAR_NETWORK is not configured');
+}
+
+const activeStellarNetwork = resolveStellarNetwork(
+  env.STELLAR_NETWORK,
+  env.STELLAR_ALLOW_LOCAL_DEFAULTS,
+);
+
 export const stellarConfig: Readonly<StellarNetworkConfig> = Object.freeze({
-  network: env.STELLAR_NETWORK,
-  networkPassphrase: STELLAR_NETWORK_PASSPHRASES[env.STELLAR_NETWORK],
-  rpcUrl: env.STELLAR_RPC_URL ?? STELLAR_DEFAULT_RPC_URLS[env.STELLAR_NETWORK],
+  network: activeStellarNetwork,
+  networkPassphrase: STELLAR_NETWORK_PASSPHRASES[activeStellarNetwork],
+  rpcUrl: env.STELLAR_RPC_URL ?? STELLAR_DEFAULT_RPC_URLS[activeStellarNetwork],
   propertyListingContractId: env.PROPERTY_LISTING_CONTRACT_ID,
   bookingContractId: env.BOOKING_CONTRACT_ID,
   confirmation: Object.freeze({

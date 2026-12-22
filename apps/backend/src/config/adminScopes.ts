@@ -39,12 +39,14 @@ export type AdminScope =
   | 'admin:properties:activate'
   | 'admin:properties:feature'
   | 'admin:properties:moderate_images' // approve / reject / remove property photos (#922)
+  | 'admin:properties:bulk_moderate'   // bulk status changes with version checks (#979)
   // Booking management
   | 'admin:bookings:read'
   // Dispute management
   | 'admin:disputes:read'
+  | 'admin:disputes:evidence'  // access dispute evidence attachments (#980)
   | 'admin:disputes:resolve'   // HIGH-RISK: financial settlement
-  // Audit logs
+  // Audit logs (admin only — audit records are sensitive, #1172)
   | 'admin:audit:read'
   // Rate limits
   | 'admin:ratelimits:read'
@@ -57,7 +59,9 @@ export type AdminScope =
   // Notification monitoring (added: feature 2)
   | 'admin:notifications:read'
   // Abuse reports (added: feature 4)
-  | 'admin:abuse:read';
+  | 'admin:abuse:read'
+  // Reported message evidence (issue #960): restricted to authorized reviewers
+  | 'admin:moderation:messages:evidence';
 
 // ── Scopes that require dual approval ────────────────────────────────────────
 
@@ -65,7 +69,6 @@ export const DUAL_APPROVAL_REQUIRED = new Set<AdminScope>([
   'admin:disputes:resolve',
   'admin:refunds:approve',
   'admin:users:suspend',
-  'admin:ledger:adjust',
 ]);
 
 // ── Role → Scope mapping ──────────────────────────────────────────────────────
@@ -86,8 +89,10 @@ export const ROLE_SCOPES: Record<AdminRole, AdminScope[]> = {
     'admin:properties:activate',
     'admin:properties:feature',
     'admin:properties:moderate_images',
+    'admin:properties:bulk_moderate',
     'admin:bookings:read',
     'admin:disputes:read',
+    'admin:disputes:evidence',
     'admin:disputes:resolve',
     'admin:audit:read',
     'admin:ratelimits:read',
@@ -97,6 +102,7 @@ export const ROLE_SCOPES: Record<AdminRole, AdminScope[]> = {
     'admin:email:read',
     'admin:notifications:read',
     'admin:abuse:read',
+    'admin:moderation:messages:evidence',
   ],
   moderator: [
     'admin:dashboard:read',
@@ -107,12 +113,14 @@ export const ROLE_SCOPES: Record<AdminRole, AdminScope[]> = {
     'admin:properties:activate',
     'admin:properties:feature',
     'admin:properties:moderate_images',
+    'admin:properties:bulk_moderate',
     'admin:bookings:read',
     'admin:disputes:read',
+    'admin:disputes:evidence',
     'admin:disputes:resolve',
-    'admin:audit:read',
     'admin:notifications:read',
     'admin:abuse:read',
+    'admin:moderation:messages:evidence',
   ],
   support: [
     'admin:users:read',
@@ -120,7 +128,6 @@ export const ROLE_SCOPES: Record<AdminRole, AdminScope[]> = {
     'admin:bookings:read',
     'admin:disputes:read',
     'admin:ratelimits:read',
-    'admin:audit:read',
     'admin:abuse:read',
     'admin:reconciliation:read',  // read-only view for support investigation (#772)
   ],
@@ -130,7 +137,6 @@ export const ROLE_SCOPES: Record<AdminRole, AdminScope[]> = {
     'admin:refunds:approve',
     'admin:reconciliation:read',
     'admin:reconciliation:write', // retry / escalate / resolve (#772)
-    'admin:audit:read',
   ],
 };
 

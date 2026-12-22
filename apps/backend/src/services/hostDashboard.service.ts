@@ -1,19 +1,50 @@
 import { supabase } from '@/config/supabase.js';
 import type { ServiceResponse } from './index.js';
 import { getHostLedgerBalanceBreakdown } from './ledger.service.js';
+import { parseDateRange, type DateRangeMetadata } from './analytics/date-range.service.js';
+import {
+  EARNINGS_METRIC_DEFINITIONS,
+  summarizeBookings,
+  type BookingFact,
+} from './analytics/host-metrics.js';
+
+/** Requested dashboard window. Dates are calendar days in `timezone`. */
+export interface HostDashboardPeriod {
+  from?: string;
+  to?: string;
+  days?: number;
+  timezone?: string;
+}
 
 export interface HostDashboardSummary {
   total_properties: number;
   active_bookings: number;
   upcoming_reservations: number;
+  /** Booking basis: gross of counted bookings created in the window. */
   total_revenue: number;
+  /** Booking basis: total_revenue minus the platform fee. */
   net_revenue: number;
-  /** Available (withdrawable) balance from the ledger — net − paid_out − disputed. */
+  /** Ledger basis: net − paid_out − disputed for ledger activity in the window. Withdrawable. */
   available_balance?: number;
-  /** Reserved funds from Pending bookings (in escrow, NOT withdrawable). */
+  /** Booking basis: net of bookings still in progress (Pending, Confirmed). Not withdrawable. */
   pending_payout?: number;
-  /** Disputed-booking funds on hold (NOT withdrawable). */
+  /** Booking basis: net of bookings on hold in a dispute. Not withdrawable. */
   disputed_balance?: number;
+  metadata?: HostDashboardMetadata;
+}
+
+export interface HostDashboardMetadata {
+  window: DateRangeMetadata;
+  currency: string;
+  /** Which basis each figure uses, so widgets and exports are read the same way. */
+  bases: {
+    total_revenue: 'booking_created_at';
+    net_revenue: 'booking_created_at';
+    pending_payout: 'booking_created_at';
+    disputed_balance: 'booking_created_at';
+    available_balance: 'ledger_entry_created_at';
+  };
+  definitions: typeof EARNINGS_METRIC_DEFINITIONS;
 }
 
 export interface HostProperty {
@@ -33,13 +64,42 @@ export interface HostProperty {
 }
 
 /**
- * Returns a summary of the host's properties, bookings, and revenue
- * for use in the host dashboard overview section.
+ * Returns the host's dashboard summary over one calendar-day window.
+ *
+ * Every figure is computed from the same parsed window and the definitions in
+ * analytics/host-metrics, so these numbers match the earnings view and export
+ * for the same dates. The metadata states the window, timezone, currency, and
+ * the basis of each figure.
  */
 export async function getHostDashboardSummary(
   hostId: string,
+  period: HostDashboardPeriod = {},
+  currency: string = 'USDC',
 ): Promise<ServiceResponse<HostDashboardSummary>> {
-  // Fetch all properties for the host
+  if (!hostId) return { success: false, error: 'hostId is required' };
+
+  const parsed = parseDateRange({
+    from: period.from,
+    to: period.to,
+    days: period.days,
+    timezone: period.timezone,
+  });
+  if (!parsed.success) return { success: false, error: parsed.error };
+  const meta = parsed.data.meta;
+
+  const metadata: HostDashboardMetadata = {
+    window: meta,
+    currency,
+    bases: {
+      total_revenue: 'booking_created_at',
+      net_revenue: 'booking_created_at',
+      pending_payout: 'booking_created_at',
+      disputed_balance: 'booking_created_at',
+      available_balance: 'ledger_entry_created_at',
+    },
+    definitions: EARNINGS_METRIC_DEFINITIONS,
+  };
+
   const { data: properties, error: propError } = await supabase
     .from('properties')
     .select('id')
@@ -62,58 +122,49 @@ export async function getHostDashboardSummary(
         available_balance: 0,
         pending_payout: 0,
         disputed_balance: 0,
+        metadata,
       },
     };
   }
 
-  const now = new Date().toISOString();
-  const sevenDaysFromNow = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-
-  // Active bookings (Confirmed status, not yet checked out)
+  // Stays are calendar dates, so overlap is checked on YYYY-MM-DD strings.
+  // Active: a Confirmed stay that overlaps [from, to] (check_out > from, check_in <= to).
   const { count: activeCount } = await supabase
     .from('bookings')
     .select('id', { count: 'exact', head: true })
     .in('property_id', propertyIds)
     .eq('status', 'Confirmed')
-    .gte('check_out', now);
+    .gt('check_out', meta.from)
+    .lte('check_in', meta.to);
 
-  // Upcoming reservations (check-in within next 7 days)
+  // Upcoming: a Confirmed stay that starts inside [from, to].
   const { count: upcomingCount } = await supabase
     .from('bookings')
     .select('id', { count: 'exact', head: true })
     .in('property_id', propertyIds)
     .eq('status', 'Confirmed')
-    .gte('check_in', now)
-    .lte('check_in', sevenDaysFromNow);
+    .gte('check_in', meta.from)
+    .lte('check_in', meta.to);
 
-  // Total + net revenue are derived from the canonical append-only ledger so
-  // the dashboard reconciles with the earnings view (Feature 4). Previously
-  // this summed booking totals as cash-available, which overstated withdrawable
-  // funds by ignoring fees, refunds, payouts, and disputed holds.
-  const breakdown = await getHostLedgerBalanceBreakdown(hostId);
-  const b = breakdown.success && breakdown.data ? breakdown.data : null;
-
-  // Reserved (Pending) and held (Disputed) funds from bookings not yet settled
-  // or on hold — never presented as withdrawable.
-  const { data: heldBookings } = await supabase
+  // Booking basis: bookings created inside the window, via the shared aggregation.
+  const { data: rows, error: rowsError } = await supabase
     .from('bookings')
-    .select('total_price, status')
+    .select('total_price, status, created_at')
     .in('property_id', propertyIds)
-    .in('status', ['Pending', 'Disputed']);
+    .gte('created_at', meta.start)
+    .lt('created_at', meta.end);
+  if (rowsError) return { success: false, error: rowsError.message };
+  const aggregate = summarizeBookings((rows ?? []) as BookingFact[], meta);
 
-  let pendingPayout = 0;
-  let disputedBalance = 0;
-  for (const hb of (heldBookings ?? []) as Array<{ total_price: number | string; status: string }>) {
-    const net = (Number(hb.total_price) || 0) * 0.95;
-    if (hb.status === 'Pending') pendingPayout += net;
-    else if (hb.status === 'Disputed') disputedBalance += net;
-  }
-
-  const round2 = (n: number) => Math.round(n * 100) / 100;
-  const gross = b?.gross ?? 0;
-  const settledNet = b?.net ?? 0;
-  const paidOut = b?.paid_out ?? 0;
-  const available = round2(settledNet - paidOut - disputedBalance);
+  // Ledger basis: settled activity inside the same window, for the withdrawable figure.
+  const breakdown = await getHostLedgerBalanceBreakdown(hostId, {
+    from: meta.start,
+    to: meta.toInclusive,
+  });
+  const ledger = breakdown.success && breakdown.data ? breakdown.data : null;
+  const availableBalance = ledger
+    ? Math.round((ledger.net - ledger.paid_out - aggregate.disputed) * 100) / 100
+    : 0;
 
   return {
     success: true,
@@ -121,11 +172,12 @@ export async function getHostDashboardSummary(
       total_properties,
       active_bookings: activeCount ?? 0,
       upcoming_reservations: upcomingCount ?? 0,
-      total_revenue: round2(gross),
-      net_revenue: available,
-      available_balance: available,
-      pending_payout: round2(pendingPayout),
-      disputed_balance: round2(disputedBalance),
+      total_revenue: aggregate.gross,
+      net_revenue: aggregate.net,
+      available_balance: availableBalance,
+      pending_payout: aggregate.pending,
+      disputed_balance: aggregate.disputed,
+      metadata,
     },
   };
 }

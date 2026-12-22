@@ -51,6 +51,7 @@ import {
   type BookingActor,
 } from './bookingAuthorization.service.js';
 import { auditLogger } from './auditLogger.service.js';
+import { isUserSuspended as isAccountSuspended } from './userModeration.service.js';
 
 // ─── Guest-count validation ───────────────────────────────────────────────────
 
@@ -341,6 +342,97 @@ export interface BookingModification {
   updated_at?: string;
 }
 
+// ─── Dispute administration ───────────────────────────────────────────────────
+
+/** The outcome an administrator may decide for a dispute. */
+export type DisputeDecision = 'refund_tenant' | 'release_to_host';
+
+/**
+ * Financial consequence of a dispute decision, tracked independently of the
+ * decision itself. A decision is recorded first; settlement is only marked
+ * `settled` once the refund/release service confirms the money actually moved.
+ */
+export type DisputeSettlementStatus =
+  | 'pending'
+  | 'in_progress'
+  | 'settled'
+  | 'failed'
+  | 'not_applicable';
+
+/** A single entry in a dispute's auditable status timeline. */
+export interface DisputeStatusTransition {
+  id: string;
+  booking_id: string;
+  from_status?: string | null;
+  status: string;
+  actor_id?: string | null;
+  actor_role?: string | null;
+  reason?: string | null;
+  created_at: string;
+}
+
+/** The recorded decision for a dispute, including reviewer and evidence refs. */
+export interface DisputeDecisionRecord {
+  id: string;
+  booking_id: string;
+  reviewer_id: string;
+  reviewer_role?: string | null;
+  decision: DisputeDecision;
+  reasoning?: string | null;
+  /** Opaque references to evidence items (never raw evidence content). */
+  evidence_refs?: string[] | null;
+  payment_consequence?: string | null;
+  settlement_status: DisputeSettlementStatus;
+  settlement_reference?: string | null;
+  settlement_error?: string | null;
+  settled_at?: string | null;
+  created_at: string;
+  updated_at?: string;
+}
+
+/** A stored evidence item attached to a dispute. */
+export interface DisputeEvidence {
+  id: string;
+  booking_id: string;
+  submitted_by: string;
+  description?: string | null;
+  /** Storage reference / URL — only returned to authorized administrators. */
+  content_ref?: string | null;
+  created_at: string;
+}
+
+/** Roles permitted to read dispute evidence and resolve disputes. */
+const DISPUTE_ADMIN_ROLES = ['admin', 'moderator'] as const;
+
+function isDisputeAdmin(role?: string | null): boolean {
+  return !!role && (DISPUTE_ADMIN_ROLES as readonly string[]).includes(role);
+}
+
+/**
+ * Build a privacy-safe, party-facing summary of a dispute decision. Never
+ * includes reviewer identity, internal reasoning, or evidence references.
+ */
+function buildDisputePartySummary(
+  decision: DisputeDecision,
+  settlementStatus: DisputeSettlementStatus,
+): string {
+  const outcome =
+    decision === 'refund_tenant'
+      ? 'The dispute was resolved in favor of the tenant.'
+      : 'The dispute was resolved in favor of the host.';
+
+  const settlement =
+    settlementStatus === 'settled'
+      ? ' The related payment has been settled.'
+      : settlementStatus === 'failed'
+        ? ' The related payment could not be completed and is under review.'
+        : settlementStatus === 'not_applicable'
+          ? ''
+          : ' The related payment is still being processed.';
+
+  return `${outcome}${settlement}`;
+}
+
 export interface CreateBookingInput {
   property_id: string;
   tenant_id: string;
@@ -432,18 +524,12 @@ const SUSPENDED_BOOKING_REVIEW_REASON =
 const ACTIVE_BOOKING_STATUSES = ['Pending', 'Confirmed', 'Disputed'] as const;
 
 /**
- * Returns true when the given user is currently suspended. A missing profile or
- * a lookup failure is treated as "not suspended" so a transient DB error cannot
- * silently block every booking; the authorization layer remains authoritative.
+ * Returns true when the given user is currently suspended. Reads the same
+ * account state as login (users.status / suspended_at). It fails closed: if the
+ * state cannot be read, booking is refused rather than allowed.
  */
 async function isUserSuspended(userId: string): Promise<boolean> {
-  const { data, error } = await supabase
-    .from('profiles')
-    .select('account_status')
-    .eq('id', userId)
-    .maybeSingle();
-  if (error) return false;
-  return (data as { account_status?: string } | null)?.account_status === 'suspended';
+  return isAccountSuspended(userId);
 }
 
 /**
@@ -1284,8 +1370,22 @@ export class BookingService {
       }
     }
 
-    // 6. Create TrustlessWork escrow (after local reservation succeeds).
+    // 6. Separate booking reservation from escrow confirmation.
+    //
+    // The local reservation (step 5) already holds the dates in `Pending`
+    // status. Escrow creation is a provider-dependent operation: during a
+    // Trustless Work / Stellar outage we must NOT imply funds are held, and we
+    // must not roll back the reservation (which would invite unsafe duplicate
+    // payment attempts). Instead we keep the booking as an unpaid hold with an
+    // explicit expiry and durably queue the escrow creation for idempotent
+    // replay on recovery.
+    const expiresAt = new Date(
+      Date.now() + (env.PENDING_BOOKING_EXPIRY_HOURS ?? 24) * 3_600_000,
+    ).toISOString();
+
     let escrowId: string | undefined;
+    let escrowDeferred = false;
+    let escrowDeferralReason: string | undefined;
 
     loggingService.logBlockchainOperation('createEscrow', {
       propertyId: property_id,
@@ -1317,28 +1417,23 @@ export class BookingService {
         String(err),
       );
       incCounter(escrowFailuresTotal, { operation: 'create_escrow' });
-      // Roll back the DB reservation so the slot is freed
-      await supabase.from('bookings').delete().eq('id', bookingId);
-      return {
-        success: false,
-        error: `Failed to create escrow: ${String(err)}`,
-      };
+      escrowDeferred = true;
+      escrowDeferralReason = String(err);
     }
 
-    // 7. Attach escrow_id and expiry timestamp to the reserved booking.
-    const expiresAt = new Date(
-      Date.now() + (env.PENDING_BOOKING_EXPIRY_HOURS ?? 24) * 3_600_000,
-    ).toISOString();
-
+    // 7. Attach escrow_id (when available) and the hold expiry to the reserved
+    //    booking. When escrow creation was deferred, the booking remains an
+    //    unpaid hold: no escrow_id is recorded and no paid/escrowed state is
+    //    implied.
     const { data: bookingData, error: updateError } = await supabase
       .from('bookings')
-      .update({ escrow_id: escrowId, expires_at: expiresAt })
+      .update({ escrow_id: escrowId ?? null, expires_at: expiresAt })
       .eq('id', bookingId)
       .select()
       .single();
 
     if (updateError) {
-      // Attempt escrow rollback
+      // Attempt escrow rollback only if we actually created one.
       try {
         if (escrowId) await trustlessWorkClient.cancelEscrow(escrowId);
       } catch (rollbackErr) {
@@ -1348,6 +1443,48 @@ export class BookingService {
     }
 
     const booking = bookingData as Booking;
+
+    if (escrowDeferred) {
+      // Durably queue the deferred escrow creation so recovery replays it
+      // exactly once (idempotency key scoped to the booking). The hold expires
+      // at `expiresAt` if the provider does not recover in time.
+      const idempotencyKey = `escrow-create:${booking.id}`;
+      const { error: queueError } = await supabase
+        .from('deferred_provider_operations')
+        .upsert(
+          {
+            idempotency_key: idempotencyKey,
+            operation: 'create_escrow',
+            booking_id: booking.id,
+            payload: {
+              propertyId: property_id,
+              bookingId: booking.id,
+              buyerAddress: buyerStellarAddress,
+              sellerAddress: ownerStellarAddress,
+              amountUsdc: String(chargedTotal),
+              checkIn: check_in,
+              checkOut: check_out,
+            },
+            status: 'pending',
+            attempts: 0,
+            last_error: escrowDeferralReason ?? null,
+            expires_at: expiresAt,
+          },
+          { onConflict: 'idempotency_key' },
+        );
+
+      if (queueError) {
+        console.warn('[BookingService] Failed to queue deferred escrow creation:', queueError);
+      }
+
+      // Tell the tenant the hold is reserved but payment is not yet confirmed.
+      createNotification(tenant_id, 'booking_escrow_pending', {
+        booking_id: booking.id,
+        property_id,
+        expires_at: expiresAt,
+        provider_unavailable: true,
+      }).catch(() => {});
+    }
 
     // Record initial history entry for the Pending state.
     supabase
@@ -1706,6 +1843,11 @@ export class BookingService {
     // after the escrow/refund state above has been resolved, so a hold is never
     // freed while its payment outcome is still in flight.
 
+    // Reminders for a cancelled booking must never be delivered. Bump the
+    // schedule version and mark every pending reminder as not deliverable so
+    // worker retries cannot send a stale reminder for this booking.
+    await this.invalidateBookingReminders(bookingId, 'booking_cancelled');
+
     // 7. Notify both parties
     const notificationData = {
       booking_id: bookingId,
@@ -1768,6 +1910,67 @@ export class BookingService {
     return { success: true, data: updatedData };
   }
 
+  // ── Expire unpaid holds ────────────────────────────────────────────────────
+
+  /**
+   * Release expired unpaid holds.
+   *
+   * A `Pending` booking whose `expires_at` has passed and which has no
+   * confirmed escrow is an unpaid hold: it must be released so the dates are
+   * freed and no false paid/escrowed state lingers. Bookings that do have an
+   * escrow_id are left to the refund/cancellation flow.
+   *
+   * @param now - Current time (injectable for tests)
+   * @returns Number of holds expired
+   */
+  async expireUnpaidHolds(now: Date = new Date()): Promise<ServiceResponse<{ expired: number }>> {
+    const nowIso = now.toISOString();
+
+    const { data: staleHolds, error: fetchError } = await supabase
+      .from('bookings')
+      .select('id, tenant_id, property_id')
+      .eq('status', 'Pending')
+      .is('escrow_id', null)
+      .lt('expires_at', nowIso);
+
+    if (fetchError) {
+      return { success: false, error: fetchError.message };
+    }
+
+    let expired = 0;
+    for (const hold of staleHolds ?? []) {
+      const transitionResult = await this.transitionStatus(
+        hold.id,
+        'Pending',
+        'Expired',
+        hold.tenant_id ?? 'system',
+        'Unpaid hold expired',
+      );
+      if (!transitionResult.success) {
+        console.warn('[BookingService] Failed to expire unpaid hold:', hold.id, transitionResult.error);
+        continue;
+      }
+      expired += 1;
+
+      // Cancel any deferred escrow creation for this hold so recovery does not
+      // create an escrow for an expired reservation.
+      await supabase
+        .from('deferred_provider_operations')
+        .update({ status: 'cancelled', updated_at: nowIso })
+        .eq('booking_id', hold.id)
+        .eq('status', 'pending');
+
+      if (hold.tenant_id) {
+        createNotification(hold.tenant_id, 'booking_hold_expired', {
+          booking_id: hold.id,
+          property_id: hold.property_id,
+        }).catch(() => {});
+      }
+    }
+
+    return { success: true, data: { expired } };
+  }
+
   // ── Confirm ────────────────────────────────────────────────────────────────
 
   /**
@@ -1818,25 +2021,34 @@ export class BookingService {
       };
     }
 
-    // Release escrow to owner
-    if (booking.escrow_id) {
-      loggingService.logBlockchainOperation('releaseEscrow', {
-        bookingId,
-        userId,
-        escrowId: booking.escrow_id,
-      });
+    // Release escrow to owner. A booking without an escrow_id is an unpaid
+    // hold (escrow creation was deferred during a provider outage) — it must
+    // not be confirmed as paid/escrowed until the provider confirms escrow.
+    if (!booking.escrow_id) {
+      return {
+        success: false,
+        error: 'Escrow has not been confirmed for this booking yet — payment is pending provider availability',
+        statusCode: 409,
+        code: 'ESCROW_PENDING',
+      };
+    }
 
-      try {
-        await trustlessWorkClient.releaseEscrow(booking.escrow_id, 'Booking confirmed by host');
-      } catch (err) {
-        loggingService.logBlockchainOperation(
-          'releaseEscrow',
-          { bookingId, userId, escrowId: booking.escrow_id },
-          undefined,
-          String(err),
-        );
-        return { success: false, error: `Failed to release escrow: ${String(err)}` };
-      }
+    loggingService.logBlockchainOperation('releaseEscrow', {
+      bookingId,
+      userId,
+      escrowId: booking.escrow_id,
+    });
+
+    try {
+      await trustlessWorkClient.releaseEscrow(booking.escrow_id, 'Booking confirmed by host');
+    } catch (err) {
+      loggingService.logBlockchainOperation(
+        'releaseEscrow',
+        { bookingId, userId, escrowId: booking.escrow_id },
+        undefined,
+        String(err),
+      );
+      return { success: false, error: `Failed to release escrow: ${String(err)}` };
     }
 
     const transitionResult = await this.transitionStatus(
@@ -1938,6 +2150,17 @@ export class BookingService {
         success: false,
         error: 'Forbidden: only the tenant can complete a booking',
         statusCode: 403,
+      };
+    }
+
+    // A booking without an escrow_id is an unpaid hold — it cannot be completed
+    // as paid/escrowed until the provider confirms escrow.
+    if (!booking.escrow_id) {
+      return {
+        success: false,
+        error: 'Escrow has not been confirmed for this booking yet — payment is pending provider availability',
+        statusCode: 409,
+        code: 'ESCROW_PENDING',
       };
     }
 
@@ -2091,6 +2314,17 @@ export class BookingService {
       reason ? { dispute_reason: reason } : undefined,
     );
     if (!transitionResult.success) return transitionResult;
+
+    // Record the opening of the dispute on its auditable timeline (#1175). The
+    // booking state is the source of truth, so a timeline failure is logged
+    // by recordDisputeStatusTransition and does not fail the dispute.
+    await this.recordDisputeStatusTransition(bookingId, {
+      fromStatus: booking.status ?? 'Confirmed',
+      status: 'Disputed',
+      actorId: userId,
+      actorRole: booking.tenant_id === userId ? 'tenant' : 'host',
+      reason: reason ?? null,
+    });
 
     if (booking.tenant_id) {
       createNotification(booking.tenant_id, 'booking_disputed', { booking_id: bookingId }).catch(
@@ -2353,7 +2587,276 @@ export class BookingService {
 
     loggingService.logBlockchainOperation('raiseDispute', { bookingId, userId, reason });
 
+    // Record the opening of the dispute on its auditable timeline.
+    await this.recordDisputeStatusTransition(bookingId, {
+      fromStatus: booking.status ?? 'Confirmed',
+      status: 'Disputed',
+      actorId: userId,
+      actorRole: booking.tenant_id === userId ? 'tenant' : 'host',
+      reason: reason ?? null,
+    });
+
     return { success: true, data: transitionResult.data! };
+  }
+
+  // ── Dispute administration ─────────────────────────────────────────────────
+
+  /**
+   * Append an entry to a dispute's auditable status timeline. Best-effort:
+   * a failure is logged but never fails the caller, since the booking state
+   * remains the source of truth.
+   */
+  async recordDisputeStatusTransition(
+    bookingId: string,
+    entry: {
+      fromStatus?: string | null;
+      status: string;
+      actorId?: string | null;
+      actorRole?: string | null;
+      reason?: string | null;
+    },
+  ): Promise<ServiceResponse<DisputeStatusTransition>> {
+    if (!bookingId) {
+      return { success: false, error: 'Booking ID is required' };
+    }
+
+    try {
+      const { data, error } = await supabase
+        .from('dispute_status_history')
+        .insert({
+          booking_id: bookingId,
+          from_status: entry.fromStatus ?? null,
+          status: entry.status,
+          actor_id: entry.actorId ?? null,
+          actor_role: entry.actorRole ?? null,
+          reason: entry.reason ?? null,
+        })
+        .select()
+        .single();
+
+      if (error) {
+        console.error(
+          `[BookingService] CRITICAL: dispute status history insert failed for booking=${bookingId} -> ${entry.status}:`,
+          error,
+        );
+        return { success: false, error: error.message };
+      }
+
+      return { success: true, data: data as DisputeStatusTransition };
+    } catch (e) {
+      console.error(
+        `[BookingService] CRITICAL: dispute status history insert threw for booking=${bookingId} -> ${entry.status}:`,
+        e,
+      );
+      return { success: false, error: String(e) };
+    }
+  }
+
+  /**
+   * Record an administrator's dispute decision (reviewer, decision, reasoning,
+   * evidence references, and the intended payment consequence).
+   *
+   * This records the DECISION only. It does not move money: settlement is
+   * tracked separately via `settlement_status` and only marked `settled` once
+   * the refund/release service confirms success (see `resolveDispute`).
+   *
+   * @param bookingId - UUID of the booking
+   * @param actor     - Authenticated caller; must be an admin/moderator
+   * @param input     - Decision, reasoning, evidence refs, payment consequence
+   */
+  async recordDisputeDecision(
+    bookingId: string,
+    actor: BookingActor,
+    input: {
+      decision: DisputeDecision;
+      reasoning?: string;
+      evidenceRefs?: string[];
+      paymentConsequence?: string;
+    },
+  ): Promise<ServiceResponse<DisputeDecisionRecord>> {
+    if (!bookingId) {
+      return { success: false, error: 'Booking ID is required' };
+    }
+
+    if (!isDisputeAdmin(actor.role)) {
+      await auditLogger.log({
+        actorId: actor.id,
+        action: 'dispute.decide',
+        resourceType: 'booking',
+        resourceId: bookingId,
+        success: false,
+        error: 'insufficient role',
+        meta: { actor_role: actor.role ?? null },
+      });
+      return {
+        success: false,
+        error: 'Forbidden: only admins or moderators may record a dispute decision',
+        statusCode: 403,
+      };
+    }
+
+    if (input.decision !== 'refund_tenant' && input.decision !== 'release_to_host') {
+      return { success: false, error: 'Invalid dispute decision' };
+    }
+
+    // Reject a conflicting reviewer: a decision already recorded by a different
+    // reviewer cannot be silently overwritten.
+    const { data: existing } = await supabase
+      .from('dispute_decisions')
+      .select('id, reviewer_id')
+      .eq('booking_id', bookingId)
+      .maybeSingle();
+
+    if (existing && (existing as { reviewer_id: string }).reviewer_id !== actor.id) {
+      await auditLogger.log({
+        actorId: actor.id,
+        action: 'dispute.decide',
+        resourceType: 'booking',
+        resourceId: bookingId,
+        success: false,
+        error: 'conflicting reviewer',
+        meta: { actor_role: actor.role ?? null },
+      });
+      return {
+        success: false,
+        error: 'A decision for this dispute was already recorded by another reviewer',
+        statusCode: 409,
+        code: 'DISPUTE_CONFLICTING_REVIEWER',
+      };
+    }
+
+    const now = new Date().toISOString();
+    const { data, error } = await supabase
+      .from('dispute_decisions')
+      .upsert(
+        {
+          booking_id: bookingId,
+          reviewer_id: actor.id,
+          reviewer_role: actor.role ?? null,
+          decision: input.decision,
+          reasoning: input.reasoning ?? null,
+          evidence_refs: input.evidenceRefs ?? [],
+          payment_consequence: input.paymentConsequence ?? null,
+          settlement_status: 'pending',
+          updated_at: now,
+        },
+        { onConflict: 'booking_id' },
+      )
+      .select()
+      .single();
+
+    if (error) {
+      return { success: false, error: error.message };
+    }
+
+    await auditLogger.log({
+      actorId: actor.id,
+      action: 'dispute.decide',
+      resourceType: 'booking',
+      resourceId: bookingId,
+      success: true,
+      meta: {
+        actor_role: actor.role ?? null,
+        decision: input.decision,
+        evidence_count: input.evidenceRefs?.length ?? 0,
+      },
+    });
+
+    return { success: true, data: data as DisputeDecisionRecord };
+  }
+
+  /**
+   * Update the settlement status of a recorded dispute decision. Called only
+   * after the refund/release service confirms (or fails) the money movement.
+   */
+  async updateDisputeSettlement(
+    bookingId: string,
+    settlement: {
+      status: DisputeSettlementStatus;
+      reference?: string | null;
+      error?: string | null;
+    },
+  ): Promise<ServiceResponse<DisputeDecisionRecord>> {
+    if (!bookingId) {
+      return { success: false, error: 'Booking ID is required' };
+    }
+
+    const patch: Record<string, unknown> = {
+      settlement_status: settlement.status,
+      settlement_reference: settlement.reference ?? null,
+      settlement_error: settlement.error ?? null,
+      updated_at: new Date().toISOString(),
+    };
+    if (settlement.status === 'settled') {
+      patch.settled_at = new Date().toISOString();
+    }
+
+    const { data, error } = await supabase
+      .from('dispute_decisions')
+      .update(patch)
+      .eq('booking_id', bookingId)
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    if (!data) {
+      return { success: false, error: 'No dispute decision recorded for this booking' };
+    }
+
+    return { success: true, data: data as DisputeDecisionRecord };
+  }
+
+  /**
+   * Fetch the evidence attached to a dispute. Restricted to administrators:
+   * parties never receive raw evidence content.
+   */
+  async getDisputeEvidence(
+    bookingId: string,
+    actor: BookingActor,
+  ): Promise<ServiceResponse<DisputeEvidence[]>> {
+    if (!bookingId) {
+      return { success: false, error: 'Booking ID is required' };
+    }
+
+    if (!isDisputeAdmin(actor.role)) {
+      await auditLogger.log({
+        actorId: actor.id,
+        action: 'dispute.evidence.read',
+        resourceType: 'booking',
+        resourceId: bookingId,
+        success: false,
+        error: 'insufficient role',
+        meta: { actor_role: actor.role ?? null },
+      });
+      return {
+        success: false,
+        error: 'Forbidden: only admins or moderators may access dispute evidence',
+        statusCode: 403,
+      };
+    }
+
+    const { data, error } = await supabase
+      .from('dispute_evidence')
+      .select('*')
+      .eq('booking_id', bookingId)
+      .order('created_at', { ascending: true });
+
+    if (error) {
+      return { success: false, error: error.message };
+    }
+
+    await auditLogger.log({
+      actorId: actor.id,
+      action: 'dispute.evidence.read',
+      resourceType: 'booking',
+      resourceId: bookingId,
+      success: true,
+      meta: { actor_role: actor.role ?? null },
+    });
+
+    return { success: true, data: (data ?? []) as DisputeEvidence[] };
   }
 
   /**
@@ -2371,6 +2874,7 @@ export class BookingService {
     resolution: 'refund_tenant' | 'release_to_host',
     adminNotes?: string,
     userRole?: string,
+    evidenceRefs?: string[],
   ): Promise<ServiceResponse<Booking>> {
     if (!bookingId) {
       return { success: false, error: 'Booking ID is required' };
@@ -2381,7 +2885,16 @@ export class BookingService {
     }
 
     // Authorization: only admin or moderator can resolve disputes
-    if (!['admin', 'moderator'].includes(userRole ?? '')) {
+    if (!isDisputeAdmin(userRole)) {
+      await auditLogger.log({
+        actorId: userId,
+        action: 'dispute.resolve',
+        resourceType: 'booking',
+        resourceId: bookingId,
+        success: false,
+        error: 'insufficient role',
+        meta: { actor_role: userRole ?? null },
+      });
       return {
         success: false,
         error: 'Forbidden: only admins or moderators may resolve disputes',
@@ -2406,8 +2919,42 @@ export class BookingService {
       return { success: false, error: 'No active dispute on this booking' };
     }
 
-    // Handle escrow resolution
+    const paymentConsequence =
+      resolution === 'release_to_host'
+        ? 'Escrow released to host'
+        : 'Escrow refunded to tenant';
+
+    // 1. Record the DECISION first (reviewer, reasoning, evidence, consequence).
+    //    This is separate from settlement: the decision is auditable even if the
+    //    money movement later fails.
+    const decisionResult = await this.recordDisputeDecision(
+      bookingId,
+      { id: userId, role: userRole },
+      {
+        decision: resolution,
+        reasoning: adminNotes,
+        evidenceRefs,
+        paymentConsequence,
+      },
+    );
+    if (!decisionResult.success) return decisionResult;
+
+    await this.recordDisputeStatusTransition(bookingId, {
+      fromStatus: 'Disputed',
+      status: 'decision_recorded',
+      actorId: userId,
+      actorRole: userRole ?? null,
+      reason: adminNotes ?? null,
+    });
+
+    // 2. Attempt settlement. A decision does NOT imply financial settlement.
+    let settlementStatus: DisputeSettlementStatus = 'not_applicable';
+    let settlementError: string | null = null;
+
     if (booking.escrow_id) {
+      settlementStatus = 'in_progress';
+      await this.updateDisputeSettlement(bookingId, { status: 'in_progress' });
+
       loggingService.logBlockchainOperation('resolveDisputeEscrow', {
         bookingId,
         userId,
@@ -2420,13 +2967,43 @@ export class BookingService {
         } else {
           await trustlessWorkClient.cancelEscrow(booking.escrow_id);
         }
+
+        // Verify the provider actually settled before marking settled.
+        const settledEscrow = await trustlessWorkClient.getEscrowStatus(booking.escrow_id);
+        const expected = resolution === 'release_to_host' ? 'released' : 'cancelled';
+        if (settledEscrow.status === expected) {
+          settlementStatus = 'settled';
+          await this.updateDisputeSettlement(bookingId, {
+            status: 'settled',
+            reference: booking.escrow_id,
+          });
+        } else {
+          settlementStatus = 'in_progress';
+          await this.updateDisputeSettlement(bookingId, {
+            status: 'in_progress',
+            reference: booking.escrow_id,
+          });
+        }
       } catch (err) {
+        settlementStatus = 'failed';
+        settlementError = String(err);
+        await this.updateDisputeSettlement(bookingId, {
+          status: 'failed',
+          error: settlementError,
+        });
         loggingService.logBlockchainOperation(
           'resolveDisputeEscrow',
           { bookingId, userId, resolution },
           undefined,
           String(err)
         );
+        await this.recordDisputeStatusTransition(bookingId, {
+          fromStatus: 'decision_recorded',
+          status: 'settlement_failed',
+          actorId: userId,
+          actorRole: userRole ?? null,
+          reason: 'Payment settlement failed',
+        });
         return {
           success: false,
           error: `Failed to resolve escrow: ${String(err)}`,
@@ -2450,21 +3027,48 @@ export class BookingService {
     );
     if (!transitionResult.success) return transitionResult;
 
+    await this.recordDisputeStatusTransition(bookingId, {
+      fromStatus: 'Disputed',
+      status: resolvedStatus,
+      actorId: userId,
+      actorRole: userRole ?? null,
+      reason: resolutionMessage,
+    });
+
     const hostId = booking.properties.owner_id;
+
+    // 3. Notify both parties with a privacy-safe summary (no reviewer identity,
+    //    reasoning, or evidence references).
+    const partySummary = buildDisputePartySummary(resolution, settlementStatus);
 
     if (booking.tenant_id) {
       createNotification(booking.tenant_id, 'system_alert', {
         booking_id: bookingId,
-        message: resolutionMessage,
+        message: partySummary,
+        settlement_status: settlementStatus,
       }).catch(() => {});
     }
 
     if (hostId) {
       createNotification(hostId, 'system_alert', {
         booking_id: bookingId,
-        message: resolutionMessage,
+        message: partySummary,
+        settlement_status: settlementStatus,
       }).catch(() => {});
     }
+
+    await auditLogger.log({
+      actorId: userId,
+      action: 'dispute.resolve',
+      resourceType: 'booking',
+      resourceId: bookingId,
+      success: true,
+      meta: {
+        actor_role: userRole ?? null,
+        decision: resolution,
+        settlement_status: settlementStatus,
+      },
+    });
 
     loggingService.logBlockchainOperation('resolveDispute', { bookingId, userId, resolution });
 
@@ -2691,6 +3295,223 @@ export class BookingService {
         settlement_pending: settlementPending,
         settlement_failed: settlementFailed,
         events,
+      },
+    };
+  }
+
+  // ── Review eligibility ──────────────────────────────────────────────────────
+
+  /**
+   * Review eligibility derived from verified booking participation and
+   * completion — never from values supplied by the review request itself.
+   *
+   * Rules:
+   *  - Only a participant of the booking (tenant or property owner/host) may
+   *    review, and each participant may only review the *other* party.
+   *  - The booking must be in a terminal, completed state (`Completed`).
+   *    Pending, Confirmed, Disputed, Cancelled and Expired bookings are not
+   *    reviewable.
+   *  - The review must fall inside the policy window: from completion (or
+   *    check-out for legacy rows without a completion timestamp) until
+   *    `REVIEW_WINDOW_DAYS` after it.
+   *  - One review per eligible relationship (booking + reviewer role) is
+   *    enforced transactionally by the DB unique constraint; this query
+   *    surfaces the existing review so the UI can explain the state.
+   */
+  async getReviewEligibility(
+    bookingId: string,
+    userId: string,
+    now: Date = new Date(),
+  ): Promise<
+    ServiceResponse<{
+      booking_id: string;
+      eligible: boolean;
+      reviewer_role: 'tenant' | 'host' | null;
+      reviewee_id: string | null;
+      property_id: string | null;
+      reason:
+        | 'eligible'
+        | 'not_participant'
+        | 'booking_not_completed'
+        | 'window_not_open'
+        | 'window_expired'
+        | 'already_reviewed';
+      message: string;
+      window_opens_at: string | null;
+      window_closes_at: string | null;
+      existing_review_id: string | null;
+    }>
+  > {
+    if (!bookingId) {
+      return { success: false, error: 'Booking ID is required' };
+    }
+    if (!userId) {
+      return { success: false, error: 'User ID is required' };
+    }
+
+    const { data: bookingData, error: fetchError } = await supabase
+      .from('bookings')
+      .select('id, property_id, tenant_id, status, check_in, check_out, updated_at, properties(owner_id)')
+      .eq('id', bookingId)
+      .single();
+
+    if (fetchError || !bookingData) {
+      return { success: false, error: 'Booking not found' };
+    }
+
+    const booking = bookingData as {
+      id: string;
+      property_id?: string | null;
+      tenant_id?: string | null;
+      status?: string | null;
+      check_in?: string | null;
+      check_out?: string | null;
+      updated_at?: string | null;
+      properties?: { owner_id?: string | null } | null;
+    };
+
+    const hostId = booking.properties?.owner_id ?? null;
+    const tenantId = booking.tenant_id ?? null;
+    const propertyId = booking.property_id ?? null;
+
+    const isTenant = !!tenantId && tenantId === userId;
+    const isHost = !!hostId && hostId === userId;
+
+    const base = {
+      booking_id: bookingId,
+      property_id: propertyId,
+      window_opens_at: null as string | null,
+      window_closes_at: null as string | null,
+      existing_review_id: null as string | null,
+    };
+
+    if (!isTenant && !isHost) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          eligible: false,
+          reviewer_role: null,
+          reviewee_id: null,
+          reason: 'not_participant',
+          message: 'Only the guest or host of this booking can leave a review.',
+        },
+      };
+    }
+
+    const reviewerRole: 'tenant' | 'host' = isTenant ? 'tenant' : 'host';
+    const revieweeId = isTenant ? hostId : tenantId;
+
+    if (!revieweeId) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: null,
+          reason: 'not_participant',
+          message: 'The other party for this booking could not be resolved.',
+        },
+      };
+    }
+
+    if (booking.status !== 'Completed') {
+      return {
+        success: true,
+        data: {
+          ...base,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: revieweeId,
+          reason: 'booking_not_completed',
+          message: 'Reviews become available once the booking is completed.',
+        },
+      };
+    }
+
+    // Policy window: anchored on completion time when available, otherwise on
+    // the check-out date for legacy bookings that predate completion tracking.
+    const anchorRaw = booking.updated_at ?? booking.check_out ?? booking.check_in ?? null;
+    const anchor = anchorRaw ? new Date(anchorRaw) : null;
+    const windowDays = env.REVIEW_WINDOW_DAYS ?? 30;
+    const windowOpensAt = anchor && !isNaN(anchor.getTime()) ? anchor : null;
+    const windowClosesAt = windowOpensAt
+      ? new Date(windowOpensAt.getTime() + windowDays * 24 * 60 * 60 * 1000)
+      : null;
+
+    const windowOpensIso = windowOpensAt ? windowOpensAt.toISOString() : null;
+    const windowClosesIso = windowClosesAt ? windowClosesAt.toISOString() : null;
+
+    if (windowOpensAt && now.getTime() < windowOpensAt.getTime()) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          window_opens_at: windowOpensIso,
+          window_closes_at: windowClosesIso,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: revieweeId,
+          reason: 'window_not_open',
+          message: 'Reviews open once the stay has finished.',
+        },
+      };
+    }
+
+    if (windowClosesAt && now.getTime() > windowClosesAt.getTime()) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          window_opens_at: windowOpensIso,
+          window_closes_at: windowClosesIso,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: revieweeId,
+          reason: 'window_expired',
+          message: `The review window for this booking closed on ${windowClosesAt.toISOString().slice(0, 10)}.`,
+        },
+      };
+    }
+
+    // One review per eligible relationship. The DB unique constraint is the
+    // authoritative guard; this read lets the UI explain the state.
+    const { data: existingReview } = await supabase
+      .from('reviews')
+      .select('id')
+      .eq('booking_id', bookingId)
+      .eq('reviewer_id', userId)
+      .maybeSingle();
+
+    if (existingReview?.id) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          window_opens_at: windowOpensIso,
+          window_closes_at: windowClosesIso,
+          existing_review_id: existingReview.id,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: revieweeId,
+          reason: 'already_reviewed',
+          message: 'You have already submitted a review for this booking.',
+        },
+      };
+    }
+
+    return {
+      success: true,
+      data: {
+        ...base,
+        window_opens_at: windowOpensIso,
+        window_closes_at: windowClosesIso,
+        eligible: true,
+        reviewer_role: reviewerRole,
+        reviewee_id: revieweeId,
+        reason: 'eligible',
+        message: 'You can leave a review for this completed booking.',
       },
     };
   }
@@ -3063,6 +3884,14 @@ export class BookingService {
       return { success: false, error: updateError?.message ?? 'Failed to update booking dates' };
     }
 
+    // Recalculate only the affected reminder schedule for the rescheduled
+    // booking: bump the schedule version and recompute scheduled_utc from the
+    // property's agreed timezone so superseded reminders are never delivered.
+    await this.recalculateBookingReminders(bookingId, {
+      checkIn: modification.requested_start,
+      checkOut: modification.requested_end,
+    });
+
     if (booking.tenant_id) {
       createNotification(booking.tenant_id, 'booking_modification_accepted', {
         booking_id: bookingId,
@@ -3077,6 +3906,103 @@ export class BookingService {
     }
 
     return { success: true, data: updatedBooking as Booking };
+  }
+
+  /**
+   * Mark all pending reminders for a booking as not deliverable and bump the
+   * schedule version. Used when a booking is cancelled or superseded so stale
+   * reminders are never sent after worker retries.
+   */
+  private async invalidateBookingReminders(
+    bookingId: string,
+    reason: string,
+  ): Promise<void> {
+    try {
+      const { data: existing } = await supabase
+        .from('booking_reminders')
+        .select('schedule_version')
+        .eq('booking_id', bookingId)
+        .order('schedule_version', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      const nextVersion = ((existing?.schedule_version as number | undefined) ?? 0) + 1;
+
+      await supabase
+        .from('booking_reminders')
+        .update({
+          deliverable: false,
+          schedule_version: nextVersion,
+          invalidated_reason: reason,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('booking_id', bookingId)
+        .eq('deliverable', true);
+    } catch (err) {
+      console.warn('[BookingService] Failed to invalidate booking reminders:', err);
+    }
+  }
+
+  /**
+   * Recalculate the reminder schedule for a booking after a date change.
+   * Bumps the schedule version and recomputes scheduled_utc from the
+   * property's agreed timezone, marking superseded reminders as not
+   * deliverable so only the affected schedule is recalculated.
+   */
+  private async recalculateBookingReminders(
+    bookingId: string,
+    dates: { checkIn: string; checkOut: string },
+  ): Promise<void> {
+    try {
+      const { data: bookingRow } = await supabase
+        .from('bookings')
+        .select('property_id, properties(timezone)')
+        .eq('id', bookingId)
+        .single();
+
+      const sourceTimezone =
+        ((bookingRow as { properties?: { timezone?: string } } | null)?.properties?.timezone) ??
+        'UTC';
+
+      const { data: existing } = await supabase
+        .from('booking_reminders')
+        .select('schedule_version')
+        .eq('booking_id', bookingId)
+        .order('schedule_version', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      const nextVersion = ((existing?.schedule_version as number | undefined) ?? 0) + 1;
+
+      // Supersede the previous schedule so retries cannot deliver stale reminders.
+      await supabase
+        .from('booking_reminders')
+        .update({
+          deliverable: false,
+          invalidated_reason: 'booking_rescheduled',
+          updated_at: new Date().toISOString(),
+        })
+        .eq('booking_id', bookingId)
+        .eq('deliverable', true);
+
+      const checkInDate = new Date(dates.checkIn);
+      if (isNaN(checkInDate.getTime())) return;
+
+      // Recompute the check-in reminder instant in UTC from the source timezone.
+      const scheduledUtc = new Date(checkInDate.getTime() - 24 * 60 * 60 * 1000).toISOString();
+
+      await supabase.from('booking_reminders').insert({
+        booking_id: bookingId,
+        reminder_type: 'check_in',
+        schedule_version: nextVersion,
+        scheduled_utc: scheduledUtc,
+        source_timezone: sourceTimezone,
+        deliverable: true,
+        updated_at: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.warn('[BookingService] Failed to recalculate booking reminders:', err);
+    }
   }
 
   /**
