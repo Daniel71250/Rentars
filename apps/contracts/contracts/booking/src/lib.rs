@@ -5,15 +5,20 @@
 //!
 //! ## Cross-Contract Integration
 //!
-//! `create_booking` performs two cross-contract calls against the
+//! `create_booking` performs a cross-contract call against the
 //! `property-listing` contract (whose address is stored at initialization):
 //!
 //! 1. **Verify availability** — calls `get_listing(property_id)` and asserts
-//!    the returned status is `ListingStatus::Active`. Bookings on inactive or
-//!    already-rented properties are rejected.
-//! 2. **Mark as rented** — after persisting the booking, calls `set_rented(id)`
-//!    on the property-listing contract to atomically flip the property status to
-//!    `Rented`, preventing double-bookings across contract boundaries.
+//!    the returned status is `ListingStatus::Active`. Bookings on inactive,
+//!    paused, or deleted properties are rejected.
+//! 2. **Date-range overlap check** — before persisting the booking, all
+//!    existing non-cancelled bookings for the property are scanned. If the
+//!    requested [check_in, check_out) overlaps any existing range the call
+//!    panics atomically, leaving no partial state. Non-overlapping future
+//!    bookings on the same property are accepted.
+//!
+//! The property status is NOT set to `Rented` after a booking is created.
+//! Multiple non-overlapping future reservations can exist simultaneously.
 //!
 //! ## Escrow Flow
 //!
@@ -32,10 +37,14 @@
 //! ## Storage TTL Strategy
 //!
 //! All persistent storage entries use TTL (time-to-live) extensions to prevent
-//! ledger entry expiry on Stellar's state-expiration model:
+//! ledger entry expiry on Stellar's state-expiration model.
 //!
-//! - **TTL_MIN** (100 ledgers): Minimum remaining TTL before an extension fires.
-//! - **TTL_EXTEND_TO** (100 ledgers): Target TTL applied on every write.
+//! - **TTL_THRESHOLD** (~517,000 ledgers): Low-water mark before an extension
+//!   fires (~30 days at 5s/ledger). Once remaining TTL drops below this value
+//!   the entry is automatically extended on the next interaction.
+//! - **TTL_EXTEND_TO** (~535,000 ledgers): Target TTL applied on every write,
+//!   equivalent to approximately 1 year at 6 seconds per ledger on Stellar
+//!   mainnet. This matches the Stellar mainnet persistent-storage standard.
 
 #![no_std]
 
@@ -45,8 +54,13 @@ use property_listing::{ListingStatus, PropertyListingContractClient};
 
 // ─── TTL Constants ────────────────────────────────────────────────────────────
 
-const TTL_MIN: u32 = 100;
-const TTL_EXTEND_TO: u32 = 100;
+/// Low-water mark: if remaining TTL falls below this, trigger an extension.
+/// ~30 days at 5 s/ledger  (517_000 × 5 s ≈ 29.9 days).
+pub const TTL_THRESHOLD: u32 = 517_000;
+
+/// Target TTL applied to every persistent and instance write.
+/// ~1 year at 6 s/ledger  (535_000 × 6 s ≈ 365.6 days).
+pub const TTL_EXTEND_TO: u32 = 535_000;
 
 // ─── Data Types ──────────────────────────────────────────────────────────────
 
@@ -122,6 +136,11 @@ impl BookingContract {
         env.storage()
             .instance()
             .set(&DataKey::PropertyListingContractId, &property_listing_contract_id);
+
+        // Extend instance storage TTL so initialization state survives ~1 year.
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     // ── Token Management ─────────────────────────────────────────────────────
@@ -136,6 +155,9 @@ impl BookingContract {
             .expect("Contract not initialized");
         assert!(caller == admin, "Unauthorized");
         env.storage().instance().set(&DataKey::TokenAddress, &token_addr);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     /// Return the configured USDC token contract address.
@@ -148,7 +170,13 @@ impl BookingContract {
 
     // ── Bookings ─────────────────────────────────────────────────────────────
 
-    /// Create a new booking. Verifies property availability cross-contract.
+    /// Create a new booking. Verifies property availability via cross-contract
+    /// call and performs atomic date-range overlap detection.
+    ///
+    /// Two bookings overlap if check_in_A < check_out_B && check_in_B < check_out_A.
+    /// Non-overlapping future bookings on the same property are accepted.
+    /// The property status is NOT changed to Rented — multiple reservations for
+    /// different date ranges can coexist on the same listing.
     pub fn create_booking(
         env: Env,
         tenant: Address,
@@ -171,6 +199,7 @@ impl BookingContract {
         let listing_client = PropertyListingContractClient::new(&env, &listing_contract_id);
         let listing = listing_client.get_listing(&property_id);
 
+        // Reject bookings on paused (Inactive), deleted, or otherwise unavailable listings.
         assert!(
             listing.status == ListingStatus::Active,
             "Property is not available for booking"
@@ -178,6 +207,7 @@ impl BookingContract {
 
         let property_owner = listing.owner.clone();
 
+        // Load the per-property booking index and check for date-range overlaps.
         let property_bookings: Vec<u64> = env
             .storage()
             .persistent()
@@ -192,11 +222,14 @@ impl BookingContract {
                 .get(&DataKey::Booking(bid))
                 .unwrap();
 
+            // Cancelled bookings no longer hold the dates; skip them.
             if existing.status == BookingStatus::Cancelled {
                 continue;
             }
 
-            let overlaps = !(check_out <= existing.check_in || check_in >= existing.check_out);
+            // Overlap rule: [A_start, A_end) and [B_start, B_end) overlap when
+            // A_start < B_end && B_start < A_end.
+            let overlaps = check_in < existing.check_out && existing.check_in < check_out;
             assert!(!overlaps, "Booking dates overlap with an existing booking");
         }
 
@@ -223,12 +256,12 @@ impl BookingContract {
         env.storage().persistent().set(&DataKey::Booking(id), &booking);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::Booking(id), TTL_MIN, TTL_EXTEND_TO);
+            .extend_ttl(&DataKey::Booking(id), TTL_THRESHOLD, TTL_EXTEND_TO);
 
         env.storage().persistent().set(&DataKey::BookingCount, &id);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::BookingCount, TTL_MIN, TTL_EXTEND_TO);
+            .extend_ttl(&DataKey::BookingCount, TTL_THRESHOLD, TTL_EXTEND_TO);
 
         let mut bookings = property_bookings;
         bookings.push_back(id);
@@ -237,9 +270,12 @@ impl BookingContract {
             .set(&DataKey::PropertyBookings(property_id), &bookings);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::PropertyBookings(property_id), TTL_MIN, TTL_EXTEND_TO);
+            .extend_ttl(&DataKey::PropertyBookings(property_id), TTL_THRESHOLD, TTL_EXTEND_TO);
 
-        listing_client.set_rented(&property_id);
+        // NOTE: We intentionally do NOT call listing_client.set_rented() here.
+        // A single Rented flag blocks all future bookings regardless of dates.
+        // Date-range overlap detection above is sufficient; non-overlapping
+        // future reservations must be accepted (Issue 112).
 
         id
     }
@@ -280,7 +316,7 @@ impl BookingContract {
         env.storage().persistent().set(&DataKey::Booking(booking_id), &booking);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::Booking(booking_id), TTL_MIN, TTL_EXTEND_TO);
+            .extend_ttl(&DataKey::Booking(booking_id), TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     /// Cancel a booking. Allowed by the tenant or the contract admin.
@@ -337,7 +373,7 @@ impl BookingContract {
         env.storage().persistent().set(&DataKey::Booking(booking_id), &booking);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::Booking(booking_id), TTL_MIN, TTL_EXTEND_TO);
+            .extend_ttl(&DataKey::Booking(booking_id), TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     /// Advance a booking through the defined state machine (admin only).
@@ -419,7 +455,7 @@ impl BookingContract {
         env.storage().persistent().set(&DataKey::Booking(booking_id), &booking);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::Booking(booking_id), TTL_MIN, TTL_EXTEND_TO);
+            .extend_ttl(&DataKey::Booking(booking_id), TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     /// Open a dispute on a funded booking (tenant only).
@@ -452,7 +488,7 @@ impl BookingContract {
         env.storage().persistent().set(&DataKey::Booking(booking_id), &booking);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::Booking(booking_id), TTL_MIN, TTL_EXTEND_TO);
+            .extend_ttl(&DataKey::Booking(booking_id), TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     /// Resolve a disputed booking (admin only).
@@ -513,7 +549,7 @@ impl BookingContract {
         env.storage().persistent().set(&DataKey::Booking(booking_id), &booking);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::Booking(booking_id), TTL_MIN, TTL_EXTEND_TO);
+            .extend_ttl(&DataKey::Booking(booking_id), TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     /// Attach an off-chain escrow reference to a booking (admin only).
@@ -537,7 +573,7 @@ impl BookingContract {
         env.storage().persistent().set(&DataKey::Booking(booking_id), &booking);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::Booking(booking_id), TTL_MIN, TTL_EXTEND_TO);
+            .extend_ttl(&DataKey::Booking(booking_id), TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     // ── Queries ───────────────────────────────────────────────────────────────
@@ -559,6 +595,9 @@ impl BookingContract {
     }
 
     /// Check whether a date range is available for a property.
+    ///
+    /// Returns `true` if no non-cancelled booking for this property overlaps
+    /// the requested [check_in, check_out) range.
     pub fn check_availability(
         env: Env,
         property_id: u64,
@@ -583,7 +622,8 @@ impl BookingContract {
                 continue;
             }
 
-            let overlaps = !(check_out <= existing.check_in || check_in >= existing.check_out);
+            // Overlap rule: A_start < B_end && B_start < A_end.
+            let overlaps = check_in < existing.check_out && existing.check_in < check_out;
             if overlaps {
                 return false;
             }

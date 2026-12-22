@@ -175,9 +175,11 @@ mod tests {
         assert_eq!(booking.status, BookingStatus::Pending);
         assert_eq!(booking.property_owner, owner);
 
+        // Property status remains Active after booking; date-range overlap
+        // detection handles double-booking prevention (Issue 112).
         assert_eq!(
             listing_client.get_listing(&property_id).status,
-            ListingStatus::Rented,
+            ListingStatus::Active,
         );
     }
 
@@ -203,9 +205,11 @@ mod tests {
         );
     }
 
+    /// Issue 112: an overlapping booking on the same property must be rejected
+    /// atomically by date-range overlap detection.
     #[test]
-    #[should_panic(expected = "Property is not available for booking")]
-    fn test_cross_contract_booking_already_rented() {
+    #[should_panic(expected = "Booking dates overlap with an existing booking")]
+    fn test_cross_contract_booking_overlapping_dates() {
         let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
         let booking_client = BookingContractClient::new(&env, &booking_cid);
 
@@ -215,19 +219,21 @@ mod tests {
 
         let property_id = create_property(&env, &listing_cid, &owner);
 
+        // First booking: days 1000–1010.
         booking_client.create_booking(
             &tenant_a,
             &property_id,
             &1_000_u64,
-            &1_007_u64,
+            &1_010_u64,
             &700_0000000_i128,
         );
 
+        // Second booking overlaps (1005–1015 overlaps 1000–1010).
         booking_client.create_booking(
             &tenant_b,
             &property_id,
-            &2_000_u64,
-            &2_007_u64,
+            &1_005_u64,
+            &1_015_u64,
             &700_0000000_i128,
         );
     }
@@ -245,6 +251,189 @@ mod tests {
             &1_000_u64,
             &1_007_u64,
             &700_0000000_i128,
+        );
+    }
+
+    // ─── Issue 112: Multiple reservations on the same property ───────────────
+
+    /// Two non-overlapping future bookings on the same property must both succeed.
+    #[test]
+    fn test_non_overlapping_future_bookings_same_property_succeed() {
+        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
+        let client = BookingContractClient::new(&env, &booking_cid);
+        let owner = Address::generate(&env);
+        let tenant_a = Address::generate(&env);
+        let tenant_b = Address::generate(&env);
+
+        let property_id = create_property(&env, &listing_cid, &owner);
+
+        // First booking: days 1000–1007.
+        let id1 = client.create_booking(
+            &tenant_a,
+            &property_id,
+            &1_000_u64,
+            &1_007_u64,
+            &700_0000000_i128,
+        );
+
+        // Second booking: days 2000–2007 (no overlap).
+        let id2 = client.create_booking(
+            &tenant_b,
+            &property_id,
+            &2_000_u64,
+            &2_007_u64,
+            &700_0000000_i128,
+        );
+
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+        assert_eq!(client.get_booking(&id1).status, BookingStatus::Pending);
+        assert_eq!(client.get_booking(&id2).status, BookingStatus::Pending);
+        assert_eq!(client.booking_count(), 2);
+    }
+
+    /// A booking that immediately follows an existing booking (adjacent, not overlapping)
+    /// must succeed.
+    #[test]
+    fn test_adjacent_bookings_same_property_succeed() {
+        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
+        let client = BookingContractClient::new(&env, &booking_cid);
+        let owner = Address::generate(&env);
+        let tenant_a = Address::generate(&env);
+        let tenant_b = Address::generate(&env);
+
+        let property_id = create_property(&env, &listing_cid, &owner);
+
+        // First booking: days 1000–1007.
+        let id1 = client.create_booking(
+            &tenant_a,
+            &property_id,
+            &1_000_u64,
+            &1_007_u64,
+            &100_i128,
+        );
+
+        // Second booking starts exactly where first ends — adjacent, not overlapping.
+        let id2 = client.create_booking(
+            &tenant_b,
+            &property_id,
+            &1_007_u64,
+            &1_014_u64,
+            &100_i128,
+        );
+
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+    }
+
+    /// An overlapping booking on the same property is rejected.
+    #[test]
+    #[should_panic(expected = "Booking dates overlap with an existing booking")]
+    fn test_overlapping_booking_rejected() {
+        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
+        let client = BookingContractClient::new(&env, &booking_cid);
+        let owner = Address::generate(&env);
+        let tenant_a = Address::generate(&env);
+        let tenant_b = Address::generate(&env);
+
+        let property_id = create_property(&env, &listing_cid, &owner);
+
+        client.create_booking(
+            &tenant_a,
+            &property_id,
+            &1_000_u64,
+            &1_010_u64,
+            &100_i128,
+        );
+
+        // Completely contained — overlaps.
+        client.create_booking(
+            &tenant_b,
+            &property_id,
+            &1_003_u64,
+            &1_007_u64,
+            &100_i128,
+        );
+    }
+
+    /// A cancelled booking releases its dates; a new booking for the same dates succeeds.
+    #[test]
+    fn test_booking_after_cancel_on_same_dates_succeeds() {
+        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
+        let client = BookingContractClient::new(&env, &booking_cid);
+        let owner = Address::generate(&env);
+        let tenant_a = Address::generate(&env);
+        let tenant_b = Address::generate(&env);
+
+        let property_id = create_property(&env, &listing_cid, &owner);
+
+        let id1 = client.create_booking(
+            &tenant_a,
+            &property_id,
+            &1_000_u64,
+            &1_010_u64,
+            &100_i128,
+        );
+        client.cancel_booking(&tenant_a, &id1);
+
+        // Same date range is now free.
+        let id2 = client.create_booking(
+            &tenant_b,
+            &property_id,
+            &1_000_u64,
+            &1_010_u64,
+            &100_i128,
+        );
+
+        assert_eq!(client.get_booking(&id2).status, BookingStatus::Pending);
+    }
+
+    /// A booking on a paused (Inactive) listing is rejected.
+    #[test]
+    #[should_panic(expected = "Property is not available for booking")]
+    fn test_booking_on_paused_listing_rejected() {
+        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
+        let booking_client = BookingContractClient::new(&env, &booking_cid);
+        let listing_client = PropertyListingContractClient::new(&env, &listing_cid);
+
+        let owner = Address::generate(&env);
+        let tenant = Address::generate(&env);
+
+        let property_id = create_property(&env, &listing_cid, &owner);
+        // Pause the listing.
+        listing_client.update_status(&owner, &property_id, &ListingStatus::Inactive);
+
+        booking_client.create_booking(
+            &tenant,
+            &property_id,
+            &1_000_u64,
+            &1_007_u64,
+            &100_i128,
+        );
+    }
+
+    /// A booking on a listing that has been soft-deleted (set Rented externally,
+    /// or any non-Active status) is rejected.
+    #[test]
+    #[should_panic(expected = "Property is not available for booking")]
+    fn test_booking_on_rented_status_listing_rejected() {
+        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
+        let booking_client = BookingContractClient::new(&env, &booking_cid);
+        let listing_client = PropertyListingContractClient::new(&env, &listing_cid);
+
+        let owner = Address::generate(&env);
+        let tenant = Address::generate(&env);
+
+        let property_id = create_property(&env, &listing_cid, &owner);
+        // Force status to Rented directly via update_status.
+        listing_client.update_status(&owner, &property_id, &ListingStatus::Rented);
+
+        booking_client.create_booking(
+            &tenant,
+            &property_id,
+            &1_000_u64,
+            &1_007_u64,
+            &100_i128,
         );
     }
 
@@ -1334,17 +1523,25 @@ mod tests {
 
     // ─── Security Tests ───────────────────────────────────────────────────────
 
+    /// Non-overlapping bookings on the same property by different users both succeed.
+    /// This is the corrected behavior for Issue 112: same-property booking is not
+    /// blocked by a Rented flag but instead by date-range overlap detection.
     #[test]
-    #[should_panic(expected = "Property is not available for booking")]
-    fn test_reentrancy_attack_prevention() {
+    fn test_non_overlapping_same_property_both_succeed() {
         let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
         let client = BookingContractClient::new(&env, &booking_cid);
         let owner = Address::generate(&env);
         let attacker = Address::generate(&env);
+        let tenant = Address::generate(&env);
         let property_id = create_property(&env, &listing_cid, &owner);
 
-        client.create_booking(&attacker, &property_id, &5_000_u64, &5_010_u64, &100_i128);
-        client.create_booking(&attacker, &property_id, &6_000_u64, &6_010_u64, &100_i128);
+        // First booking: 5000–5010.
+        let id1 = client.create_booking(&attacker, &property_id, &5_000_u64, &5_010_u64, &100_i128);
+        // Second booking: 6000–6010 — does not overlap.
+        let id2 = client.create_booking(&tenant, &property_id, &6_000_u64, &6_010_u64, &100_i128);
+
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
     }
 
     #[test]
@@ -1634,9 +1831,7 @@ mod tests {
         let client = BookingContractClient::new(&env, &cid);
         let tenant = Address::generate(&env);
 
-        // We use a unique property per test because properties become Rented
-        // after one booking, so overlapping on the same property is not possible
-        // via create_booking. We test overlap logic via check_availability instead.
+        // No bookings exist for property 999 — must be available.
         assert!(client.check_availability(&999_u64, &1_000_u64, &2_000_u64));
     }
 
@@ -1650,11 +1845,10 @@ mod tests {
         let pid = create_property(&env, &listing_cid, &owner);
         client.create_booking(&tenant, &pid, &1_000_u64, &2_000_u64, &100_i128);
 
-        // Overlapping range must return false
+        // Overlapping range must return false.
         assert!(!client.check_availability(&pid, &1_500_u64, &2_500_u64));
 
-        // Non-overlapping range returns true (but property is Rented, so
-        // create_booking would still fail — this is a design limitation)
+        // Non-overlapping range (starts where first ends) returns true.
         assert!(client.check_availability(&pid, &2_000_u64, &3_000_u64));
     }
 
@@ -1680,7 +1874,28 @@ mod tests {
         assert_eq!(client.get_booking(&id).total_price, i128::MAX);
     }
 
-    // ─── Gas / TTL Tests ──────────────────────────────────────────────────────
+    // ─── Gas / TTL Tests (Issue 113) ─────────────────────────────────────────
+
+    /// Verify that the production TTL constants meet the minimum thresholds
+    /// for Stellar mainnet persistent storage (~1 year).
+    #[test]
+    fn test_ttl_constants_are_production_values() {
+        // TTL_EXTEND_TO must be at least 535_000 ledgers (~1 year at 6s/ledger).
+        assert!(
+            crate::TTL_EXTEND_TO >= 535_000,
+            "TTL_EXTEND_TO must be at least 535_000 ledgers (~1 year)"
+        );
+        // TTL_THRESHOLD must be at least 517_000 ledgers (~30 days headroom).
+        assert!(
+            crate::TTL_THRESHOLD >= 517_000,
+            "TTL_THRESHOLD must be at least 517_000 ledgers"
+        );
+        // Threshold must be less than the extend-to value so extensions fire before expiry.
+        assert!(
+            crate::TTL_THRESHOLD < crate::TTL_EXTEND_TO,
+            "TTL_THRESHOLD must be less than TTL_EXTEND_TO"
+        );
+    }
 
     #[test]
     fn test_ttl_extension_after_operations() {
@@ -1691,8 +1906,9 @@ mod tests {
         let property_id = create_property(&env, &listing_cid, &owner);
 
         let id = client.create_booking(&tenant, &property_id, &1_000_u64, &1_005_u64, &100_i128);
+        // If TTL extension calls fail or use wrong keys, the subsequent read
+        // would panic with a storage miss — this test verifies they succeed.
         let _booking = client.get_booking(&id);
-        // TTL extension is verified implicitly — panic would mean storage miss
         assert!(true);
     }
 

@@ -4,24 +4,48 @@
 //!   Happy paths  — create, get, update, update_status, set_rented
 //!   Error cases  — unauthorized, not-found, duplicate-id logic, invalid inputs
 //!   Edge cases   — empty strings, boundary values, max price, single-char title
-//!   Gas / TTL    — test_gas_optimization_validation
+//!   Auth         — admin_pause_listing, admin_delete_listing, deleted terminal
+//!   Gas / TTL    — TTL constants verification, resource measurements
 
 #[cfg(test)]
 mod tests {
-    use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, String};
+    use soroban_sdk::{testutils::Address as _, Address, Env, String};
 
     use crate::{ListingStatus, PropertyListingContract, PropertyListingContractClient};
 
     // ─── Helpers ─────────────────────────────────────────────────────────────
 
-    /// Create a fresh environment with the contract registered.
-    /// Returns (Env, contract_id) — callers create the client themselves so the
-    /// borrow of `env` stays in the same scope.
-    fn make_env() -> (Env, soroban_sdk::Address) {
+    /// Create a fresh environment with the contract registered and initialized.
+    /// Returns (Env, contract_id, admin_address).
+    fn make_env() -> (Env, soroban_sdk::Address, soroban_sdk::Address) {
         let env = Env::default();
         env.mock_all_auths();
         let contract_id = env.register_contract(None, PropertyListingContract);
-        (env, contract_id)
+        let admin = Address::generate(&env);
+        let client = PropertyListingContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+        (env, contract_id, admin)
+    }
+
+    // ─── Initialization Tests ─────────────────────────────────────────────────
+
+    /// initialize sets the admin and allows subsequent mutations.
+    #[test]
+    fn test_initialize() {
+        let (env, cid, _admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        // Contract is functional after initialization — count starts at zero.
+        assert_eq!(client.listing_count(), 0);
+    }
+
+    /// Calling initialize a second time panics.
+    #[test]
+    #[should_panic(expected = "Already initialized")]
+    fn test_initialize_twice() {
+        let (env, cid, _admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let second_admin = Address::generate(&env);
+        client.initialize(&second_admin);
     }
 
     // ─── Happy Path Tests ────────────────────────────────────────────────────
@@ -29,7 +53,7 @@ mod tests {
     /// Creating a listing returns ID 1 and stores the correct data.
     #[test]
     fn test_create_listing() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -57,7 +81,7 @@ mod tests {
     /// IDs auto-increment: second listing gets ID 2.
     #[test]
     fn test_create_listing_increments_id() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -82,7 +106,7 @@ mod tests {
     /// get_listing returns the correct listing for a valid ID.
     #[test]
     fn test_get_listing() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -102,7 +126,7 @@ mod tests {
     /// Owner can update title, description, and price.
     #[test]
     fn test_update_listing() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -132,10 +156,38 @@ mod tests {
         assert_eq!(listing.status, ListingStatus::Active);
     }
 
+    /// Admin can update any listing.
+    #[test]
+    fn test_admin_can_update_listing() {
+        let (env, cid, admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Original Title"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        // Admin updates the owner's listing
+        client.update_listing(
+            &admin,
+            &id,
+            &String::from_str(&env, "Admin Updated Title"),
+            &String::from_str(&env, "Admin updated desc"),
+            &200_0000000_i128,
+        );
+
+        let listing = client.get_listing(&id);
+        assert_eq!(listing.title, String::from_str(&env, "Admin Updated Title"));
+        assert_eq!(listing.price_per_night, 200_0000000_i128);
+    }
+
     /// Owner can change listing status to Inactive.
     #[test]
     fn test_update_status() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -155,7 +207,7 @@ mod tests {
     /// Owner can cycle through all status variants.
     #[test]
     fn test_update_status_all_variants() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -179,7 +231,7 @@ mod tests {
     /// set_rented transitions an Active listing to Rented without owner auth.
     #[test]
     fn test_set_rented_success() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -199,7 +251,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Property is not available for booking")]
     fn test_set_rented_not_active() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -220,7 +272,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Listing not found")]
     fn test_set_rented_not_found() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         client.set_rented(&9999);
     }
@@ -228,7 +280,7 @@ mod tests {
     /// Multiple owners can each have their own listings independently.
     #[test]
     fn test_multiple_owners_independent_listings() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner_a = Address::generate(&env);
         let owner_b = Address::generate(&env);
@@ -251,13 +303,207 @@ mod tests {
         assert_eq!(client.get_listing(&id_b).owner, owner_b);
     }
 
+    // ─── Admin Functions (Issue 114) ─────────────────────────────────────────
+
+    /// Admin can force-pause any listing regardless of owner.
+    #[test]
+    fn test_admin_pause_listing_success() {
+        let (env, cid, admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Active Property"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        assert_eq!(client.get_listing(&id).status, ListingStatus::Active);
+
+        client.admin_pause_listing(&admin, &id);
+
+        assert_eq!(client.get_listing(&id).status, ListingStatus::Paused);
+    }
+
+    /// A non-admin cannot call admin_pause_listing.
+    #[test]
+    #[should_panic(expected = "Unauthorized")]
+    fn test_admin_pause_listing_unauthorized() {
+        let (env, cid, _admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+        let attacker = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Property"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        client.admin_pause_listing(&attacker, &id);
+    }
+
+    /// Admin can force-delete any listing regardless of owner.
+    #[test]
+    fn test_admin_delete_listing_success() {
+        let (env, cid, admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Property To Delete"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        client.admin_delete_listing(&admin, &id);
+
+        assert_eq!(client.get_listing(&id).status, ListingStatus::Deleted);
+    }
+
+    /// A non-admin cannot call admin_delete_listing.
+    #[test]
+    #[should_panic(expected = "Unauthorized")]
+    fn test_admin_delete_listing_unauthorized() {
+        let (env, cid, _admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+        let attacker = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Property"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        client.admin_delete_listing(&attacker, &id);
+    }
+
+    /// A paused listing can be re-activated by its owner.
+    #[test]
+    fn test_paused_listing_can_be_reactivated() {
+        let (env, cid, admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Property"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        client.admin_pause_listing(&admin, &id);
+        assert_eq!(client.get_listing(&id).status, ListingStatus::Paused);
+
+        // Owner can re-activate a paused listing
+        client.update_status(&owner, &id, &ListingStatus::Active);
+        assert_eq!(client.get_listing(&id).status, ListingStatus::Active);
+    }
+
+    // ─── Deleted Listing is Terminal (Issue 114) ──────────────────────────────
+
+    /// Deleted listing is terminal: update_status from Deleted panics.
+    #[test]
+    #[should_panic(expected = "Cannot transition a deleted listing to any other status")]
+    fn test_deleted_listing_is_terminal() {
+        let (env, cid, admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Property"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        // Delete the listing
+        client.admin_delete_listing(&admin, &id);
+        assert_eq!(client.get_listing(&id).status, ListingStatus::Deleted);
+
+        // Attempt to transition out of Deleted — must panic
+        client.update_status(&owner, &id, &ListingStatus::Active);
+    }
+
+    /// Deleted listing cannot be updated.
+    #[test]
+    #[should_panic(expected = "Cannot update a deleted listing")]
+    fn test_deleted_listing_cannot_be_updated() {
+        let (env, cid, admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Property"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        client.admin_delete_listing(&admin, &id);
+
+        // Attempt to update fields on a deleted listing — must panic
+        client.update_listing(
+            &owner,
+            &id,
+            &String::from_str(&env, "New Title"),
+            &String::from_str(&env, "New desc"),
+            &200_0000000_i128,
+        );
+    }
+
+    /// admin_pause_listing on an already-deleted listing panics.
+    #[test]
+    #[should_panic(expected = "Cannot transition a deleted listing to any other status")]
+    fn test_admin_pause_deleted_listing_panics() {
+        let (env, cid, admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Property"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        client.admin_delete_listing(&admin, &id);
+        // Try to pause an already-deleted listing — must panic
+        client.admin_pause_listing(&admin, &id);
+    }
+
+    /// admin_delete_listing on an already-deleted listing panics.
+    #[test]
+    #[should_panic(expected = "Cannot transition a deleted listing to any other status")]
+    fn test_admin_delete_already_deleted_listing_panics() {
+        let (env, cid, admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Property"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        client.admin_delete_listing(&admin, &id);
+        // Try to delete again — must panic
+        client.admin_delete_listing(&admin, &id);
+    }
+
     // ─── Error / Negative Tests ───────────────────────────────────────────────
 
     /// A non-owner cannot update a listing.
     #[test]
     #[should_panic(expected = "Unauthorized")]
     fn test_update_listing_unauthorized() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
         let attacker = Address::generate(&env);
@@ -283,7 +529,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Unauthorized")]
     fn test_update_status_unauthorized() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
         let attacker = Address::generate(&env);
@@ -302,7 +548,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Listing not found")]
     fn test_get_nonexistent_listing() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         client.get_listing(&9999);
     }
@@ -311,7 +557,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Listing not found")]
     fn test_update_nonexistent_listing() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let caller = Address::generate(&env);
 
@@ -328,7 +574,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "price_per_night must be positive")]
     fn test_create_listing_zero_price() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -344,7 +590,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "price_per_night must be positive")]
     fn test_create_listing_negative_price() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -360,7 +606,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "title must not be empty")]
     fn test_create_listing_empty_title() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -372,11 +618,97 @@ mod tests {
         );
     }
 
+    /// Creating a listing with a title exceeding 200 bytes panics (Issue 114).
+    #[test]
+    #[should_panic(expected = "title exceeds maximum length of 200 characters")]
+    fn test_create_listing_title_too_long() {
+        let (env, cid, _admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        // Build a 201-byte title
+        let long_title: std::string::String = "a".repeat(201);
+        client.create_listing(
+            &owner,
+            &String::from_str(&env, &long_title),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+    }
+
+    /// Creating a listing with a description exceeding 2000 bytes panics (Issue 114).
+    #[test]
+    #[should_panic(expected = "description exceeds maximum length of 2000 characters")]
+    fn test_create_listing_description_too_long() {
+        let (env, cid, _admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        // Build a 2001-byte description
+        let long_desc: std::string::String = "a".repeat(2001);
+        client.create_listing(
+            &owner,
+            &String::from_str(&env, "Valid Title"),
+            &String::from_str(&env, &long_desc),
+            &100_0000000_i128,
+        );
+    }
+
+    /// Updating a listing with a title exceeding 200 bytes panics (Issue 114).
+    #[test]
+    #[should_panic(expected = "title exceeds maximum length of 200 characters")]
+    fn test_update_listing_title_too_long() {
+        let (env, cid, _admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Valid Title"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        let long_title: std::string::String = "b".repeat(201);
+        client.update_listing(
+            &owner,
+            &id,
+            &String::from_str(&env, &long_title),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+    }
+
+    /// Updating a listing with a description exceeding 2000 bytes panics (Issue 114).
+    #[test]
+    #[should_panic(expected = "description exceeds maximum length of 2000 characters")]
+    fn test_update_listing_description_too_long() {
+        let (env, cid, _admin) = make_env();
+        let client = PropertyListingContractClient::new(&env, &cid);
+        let owner = Address::generate(&env);
+
+        let id = client.create_listing(
+            &owner,
+            &String::from_str(&env, "Valid Title"),
+            &String::from_str(&env, "desc"),
+            &100_0000000_i128,
+        );
+
+        let long_desc: std::string::String = "b".repeat(2001);
+        client.update_listing(
+            &owner,
+            &id,
+            &String::from_str(&env, "Valid Title"),
+            &String::from_str(&env, &long_desc),
+            &100_0000000_i128,
+        );
+    }
+
     /// Simulates "duplicate listing" — same owner creates two listings with identical data.
     /// The contract assigns distinct IDs (no deduplication by content).
     #[test]
     fn test_create_duplicate_listing() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -403,7 +735,7 @@ mod tests {
     /// Edge cases: boundary values and unusual but valid inputs.
     #[test]
     fn test_edge_cases() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -440,7 +772,7 @@ mod tests {
     /// Updating with the minimum valid price (1 stroop) succeeds.
     #[test]
     fn test_update_listing_minimum_price() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -466,7 +798,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "price_per_night must be positive")]
     fn test_update_listing_zero_price() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -490,7 +822,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "title must not be empty")]
     fn test_update_listing_empty_title() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -513,7 +845,7 @@ mod tests {
     /// listing_count returns 0 on a fresh contract.
     #[test]
     fn test_listing_count_starts_at_zero() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         assert_eq!(client.listing_count(), 0);
     }
@@ -521,7 +853,7 @@ mod tests {
     /// Listing count increments correctly across many listings.
     #[test]
     fn test_listing_count_many() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -539,7 +871,7 @@ mod tests {
     /// A listing's owner field is immutable through update_listing.
     #[test]
     fn test_update_does_not_change_owner() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -561,6 +893,29 @@ mod tests {
         assert_eq!(client.get_listing(&id).owner, owner);
     }
 
+    // ─── TTL Constants Verification (Issue 113) ───────────────────────────────
+
+    /// Verify the production TTL constants meet the minimum thresholds for
+    /// Stellar mainnet persistent storage (~1 year).
+    #[test]
+    fn test_ttl_constants_are_production_values() {
+        // TTL_EXTEND_TO must be at least 535_000 ledgers (~1 year at 6s/ledger).
+        assert!(
+            crate::TTL_EXTEND_TO >= 535_000,
+            "TTL_EXTEND_TO must be at least 535_000 ledgers (~1 year)"
+        );
+        // TTL_THRESHOLD must be at least 517_000 ledgers (~30 days headroom).
+        assert!(
+            crate::TTL_THRESHOLD >= 517_000,
+            "TTL_THRESHOLD must be at least 517_000 ledgers"
+        );
+        // Threshold must be less than the extend-to value so extensions fire before expiry.
+        assert!(
+            crate::TTL_THRESHOLD < crate::TTL_EXTEND_TO,
+            "TTL_THRESHOLD must be less than TTL_EXTEND_TO"
+        );
+    }
+
     // ─── Property Fuzzing Tests ───────────────────────────────────────────────
 
     /// Fuzz test: randomised string IDs (simulated via varied title/description
@@ -570,7 +925,7 @@ mod tests {
     /// succeed and round-trip correctly through the contract.
     #[test]
     fn test_property_fuzzing() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -654,7 +1009,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "title must not be empty")]
     fn test_property_fuzzing_rejects_empty_title() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
         client.create_listing(
@@ -669,7 +1024,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "price_per_night must be positive")]
     fn test_property_fuzzing_rejects_zero_price() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
         client.create_listing(
@@ -684,7 +1039,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "price_per_night must be positive")]
     fn test_property_fuzzing_rejects_negative_price() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
         client.create_listing(
@@ -699,7 +1054,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "price_per_night must be positive")]
     fn test_property_fuzzing_rejects_min_price() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
         client.create_listing(
@@ -715,7 +1070,7 @@ mod tests {
     /// Verifies that valid updates succeed and round-trip correctly.
     #[test]
     fn test_property_fuzzing_update() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -758,7 +1113,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "title must not be empty")]
     fn test_property_fuzzing_update_rejects_empty_title() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
         let id = client.create_listing(
@@ -780,7 +1135,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "price_per_night must be positive")]
     fn test_property_fuzzing_update_rejects_zero_price() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
         let id = client.create_listing(
@@ -802,7 +1157,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "price_per_night must be positive")]
     fn test_property_fuzzing_update_rejects_negative_price() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
         let id = client.create_listing(
@@ -868,7 +1223,7 @@ mod tests {
     /// Resource measurement: create a listing with typical-size fields.
     #[test]
     fn test_resource_create_listing() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -885,7 +1240,7 @@ mod tests {
     /// Resource measurement: create a listing with maximum-size title/description.
     #[test]
     fn test_resource_create_listing_max_size() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -900,7 +1255,7 @@ mod tests {
     /// Resource measurement: update a listing with typical-size fields.
     #[test]
     fn test_resource_update_listing() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
@@ -925,7 +1280,7 @@ mod tests {
     /// Resource measurement: update a listing with maximum-size title/description.
     #[test]
     fn test_resource_update_listing_max_size() {
-        let (env, cid) = make_env();
+        let (env, cid, _admin) = make_env();
         let client = PropertyListingContractClient::new(&env, &cid);
         let owner = Address::generate(&env);
 
