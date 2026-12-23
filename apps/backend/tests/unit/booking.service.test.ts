@@ -200,6 +200,16 @@ describe('BookingService', () => {
       expect(result.success).toBe(true);
       expect(result.data?.status).toBe('Pending');
       expect(result.data?.escrow_id).toBe('escrow-123');
+      expect(mockTrustlessWork.createBookingEscrow).toHaveBeenCalledWith(
+        expect.objectContaining({ bookingId: 'reserved-id' }),
+        {
+          context: {
+            operationKey: 'escrow-create:reserved-id',
+            bookingId: 'reserved-id',
+            operation: 'escrow.create',
+          },
+        },
+      );
     });
 
     it('should return error when required fields are missing', async () => {

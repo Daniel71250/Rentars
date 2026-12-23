@@ -17,6 +17,7 @@ import {
   refreshExchangeRates,
   SUPPORTED_DISPLAY_CURRENCIES,
   classifyProviderError,
+  ExchangeRatesUnavailableError,
   type ExchangeRateFreshness,
 } from '@/services/exchangeRate.service.js';
 import { authenticate } from '@/middleware/auth.middleware.js';
@@ -107,7 +108,20 @@ function buildPrecisionMap(): Record<string, number> {
  *   align with when the server will have fresh data.
  */
 router.get('/', async (_req: Request, res: Response): Promise<void> => {
-  const rates = await getExchangeRates();
+  let rates;
+  try {
+    rates = await getExchangeRates();
+  } catch (err) {
+    if (err instanceof ExchangeRatesUnavailableError) {
+      res.status(503).json({
+        error: 'Exchange rates are unavailable',
+        provider_error: err.providerError,
+        quote_eligible: false,
+      });
+      return;
+    }
+    throw err;
+  }
 
   // Tell browsers / CDNs how long to cache the response.
   // Use a shorter window when the rates are stale so clients retry sooner.

@@ -1,113 +1,166 @@
 #!/usr/bin/env node
 /**
  * Bundle size checker — compares Next.js build output against performance budgets.
- * 
+ *
  * Usage:
- *   npm run build && node scripts/check-bundle-size.ts
- * 
- * Exits with code 1 if any route exceeds its budget.
+ *   yarn build && yarn bundle:check   (or: node scripts/check-bundle-size.ts)
+ *
+ * Per-route JS sizes come from .next/build-manifest.json (Pages Router) and
+ * .next/app-build-manifest.json (App Router); shared/framework chunks listed
+ * on every referencing route are therefore counted per route — an upper
+ * bound. The per-route table is printed and written to bundle-report.json.
+ *
+ * Exit codes:
+ *   0 — no build output present, or every route is within budget;
+ *   1 — a budget is exceeded AND BUNDLE_BUDGET_ENFORCE=1 (CI gate).
+ *       Without the env var, excess is reported as a warning only.
  */
 
 import fs from 'fs';
 import path from 'path';
-
-interface BundleSizeMetrics {
-  js: string;
-  css: string;
-  total: string;
-  note?: string;
-}
-
-interface Budget {
-  route: string;
-  description: string;
-  metrics: {
-    bundleSize: BundleSizeMetrics;
-    [key: string]: any;
-  };
-}
+import {
+  parseSize,
+  routeJsBytes,
+  evaluateBudgets,
+  type RouteBudget,
+  type RouteBudgetResult,
+  type RouteManifests,
+} from '../src/lib/bundleBudget';
 
 interface BudgetConfig {
-  budgets: Budget[];
-  baseline: any;
+  budgets: RouteBudget[];
+  [key: string]: unknown;
 }
 
-function parseSize(sizeStr: string): number {
-  const match = sizeStr.match(/^(\d+(?:\.\d+)?)(kb|mb)$/i);
-  if (!match) throw new Error(`Invalid size format: ${sizeStr}`);
-  
-  const value = parseFloat(match[1]);
-  const unit = match[2].toLowerCase();
-  
-  return unit === 'mb' ? value * 1024 : value;
+function readJsonFile(filePath: string): Record<string, unknown> {
+  return JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
 }
 
-function formatSize(kb: number): string {
-  if (kb < 1024) return `${kb.toFixed(1)}kb`;
-  return `${(kb / 1024).toFixed(2)}mb`;
+/**
+ * The App Router manifest maps route → files but also carries bookkeeping
+ * keys (e.g. `sortedPages`); keep only route → string[] entries.
+ */
+function appManifestRoutes(raw: Record<string, unknown>): Record<string, string[]> {
+  const routes: Record<string, string[]> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (Array.isArray(value)) {
+      routes[key] = value.filter((entry): entry is string => typeof entry === 'string');
+    }
+  }
+  return routes;
+}
+
+function formatKb(kb: number): string {
+  return `${kb.toFixed(1)}kb`;
 }
 
 function checkBundleSize(): void {
-  const budgetPath = path.join(process.cwd(), 'performance-budgets.json');
-  const buildManifestPath = path.join(process.cwd(), '.next/build-manifest.json');
-  
+  const root = process.cwd();
+  const budgetPath = path.join(root, 'performance-budgets.json');
+  const pagesManifestPath = path.join(root, '.next/build-manifest.json');
+  const appManifestPath = path.join(root, '.next/app-build-manifest.json');
+
   if (!fs.existsSync(budgetPath)) {
     console.error('❌ performance-budgets.json not found');
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
-  if (!fs.existsSync(buildManifestPath)) {
-    console.error('❌ .next/build-manifest.json not found. Run `npm run build` first.');
-    process.exit(1);
+  if (!fs.existsSync(pagesManifestPath) && !fs.existsSync(appManifestPath)) {
+    // No build output (lint/type pipelines, fresh clones) — nothing to check.
+    console.log('ℹ️  No .next build output exists — bundle budgets were not evaluated.');
+    return;
   }
 
-  const config: BudgetConfig = JSON.parse(fs.readFileSync(budgetPath, 'utf-8'));
-  const manifest = JSON.parse(fs.readFileSync(buildManifestPath, 'utf-8'));
+  const config = readJsonFile(budgetPath) as unknown as BudgetConfig;
+  const budgets = Array.isArray(config.budgets) ? config.budgets : [];
+
+  const manifests: RouteManifests = {};
+  if (fs.existsSync(pagesManifestPath)) {
+    const pagesManifest = readJsonFile(pagesManifestPath);
+    const pages = pagesManifest.pages;
+    if (pages && typeof pages === 'object') {
+      manifests.pages = appManifestRoutes(pages as Record<string, unknown>);
+    }
+  }
+  if (fs.existsSync(appManifestPath)) {
+    manifests.app = appManifestRoutes(readJsonFile(appManifestPath));
+  }
+
+  const fileBytes = (entry: string): number => {
+    try {
+      const stats = fs.statSync(path.join(root, '.next', entry));
+      return stats.isFile() ? stats.size : -1;
+    } catch {
+      return -1;
+    }
+  };
+
+  const actuals = routeJsBytes(manifests, fileBytes);
+  const results: RouteBudgetResult[] = evaluateBudgets(actuals, budgets);
 
   console.log('\n📦 Bundle Size Budget Check\n');
   console.log('━'.repeat(80));
+  console.log(
+    `${'route'.padEnd(24)}${'actual (js)'.padStart(14)}${'budget (js)'.padStart(14)}   status`,
+  );
+  console.log('─'.repeat(80));
 
-  let hasViolations = false;
-  let hasWarnings = false;
-
-  for (const budget of config.budgets) {
-    const budgetJs = parseSize(budget.metrics.bundleSize.js);
-    const budgetCss = parseSize(budget.metrics.bundleSize.css);
-    const budgetTotal = parseSize(budget.metrics.bundleSize.total);
-
-    console.log(`\n${budget.route} — ${budget.description}`);
-    
-    // Note: Actual implementation would parse Next.js build stats
-    // For now, provide a placeholder that shows the structure
-    console.log(`  Budget JS:    ${budget.metrics.bundleSize.js}`);
-    console.log(`  Budget CSS:   ${budget.metrics.bundleSize.css}`);
-    console.log(`  Budget Total: ${budget.metrics.bundleSize.total}`);
-    
-    if (budget.metrics.bundleSize.note) {
-      console.log(`  Note: ${budget.metrics.bundleSize.note}`);
-    }
-    
-    // TODO: Parse .next/static and compare against budgets
-    // For now, just show budget targets
-    console.log(`  ✅ Within budget`);
+  for (const result of results) {
+    const status = result.exceeded ? '❌ exceeded' : '✅ within budget';
+    console.log(
+      `${result.route.padEnd(24)}${formatKb(result.actualKb).padStart(14)}${formatKb(
+        result.budgetKb,
+      ).padStart(14)}   ${status}`,
+    );
   }
 
-  console.log('\n━'.repeat(80));
+  console.log('─'.repeat(80));
 
-  if (hasViolations) {
-    console.log('\n❌ Bundle size budget violations detected');
-    console.log('   Run `npm run build -- --profile` to analyze bundle composition');
-    process.exit(1);
-  } else if (hasWarnings) {
-    console.log('\n⚠️  Bundle size approaching budget limits');
-    process.exit(0);
+  // Machine-readable report for CI artefacts and trend dashboards.
+  const report = {
+    generatedAt: new Date().toISOString(),
+    enforcement: process.env.BUNDLE_BUDGET_ENFORCE === '1' ? 'enforce' : 'warn',
+    attribution:
+      'Per-route JS bytes from .next/build-manifest.json + .next/app-build-manifest.json; shared chunks counted per referencing route (upper bound).',
+    routes: results,
+  };
+  try {
+    fs.writeFileSync(path.join(root, 'bundle-report.json'), `${JSON.stringify(report, null, 2)}\n`);
+    console.log('\n📝 Per-route table written to bundle-report.json');
+  } catch (err) {
+    console.warn('⚠️  Failed to write bundle-report.json:', err);
+  }
+
+  const exceededRoutes = results.filter((result) => result.exceeded);
+  if (exceededRoutes.length === 0) {
+    console.log('\n✅ All route bundles within budget');
+    return;
+  }
+
+  console.log(
+    `\n⚠️  ${exceededRoutes.length} route(s) exceed their JS budget (upper-bound attribution):`,
+  );
+  for (const route of exceededRoutes) {
+    console.log(
+      `   ${route.route}: ${formatKb(route.actualKb)} actual vs ${formatKb(route.budgetKb)} budget`,
+    );
+  }
+
+  if (process.env.BUNDLE_BUDGET_ENFORCE === '1') {
+    console.log('\n❌ BUNDLE_BUDGET_ENFORCE=1 — failing the build');
+    process.exitCode = 1;
   } else {
-    console.log('\n✅ All bundles within budget');
-    process.exit(0);
+    console.log('\nℹ️  Warning only — set BUNDLE_BUDGET_ENFORCE=1 to fail CI on excess');
   }
 }
 
-// Run if executed directly
-if (require.main === module) {
+// Run when executed directly (not when imported by tests).
+const invokedDirectly = Boolean(
+  process.argv[1] && process.argv[1].includes('check-bundle-size'),
+);
+if (invokedDirectly) {
   checkBundleSize();
 }
+
+export { parseSize, checkBundleSize };

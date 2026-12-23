@@ -15,6 +15,7 @@
 export * from './auth.schema.js';
 export * from './booking.schema.js';
 export * from './notification.schema.js';
+export * from './pagination.schema.js';
 export * from './payment.schema.js';
 export * from './profile.schema.js';
 export * from './property.schema.js';

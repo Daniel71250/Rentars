@@ -76,6 +76,22 @@ export interface Review {
 /** Default appeal window in days from the moderation action. */
 const DEFAULT_APPEAL_WINDOW_DAYS = 14;
 
+/**
+ * Distinct active reports required before a review is automatically hidden
+ * pending moderator review. Automation only ever *hides* (never removes) and
+ * always writes an audit entry attributed to the `automation` actor with the
+ * threshold metadata — a human moderator still resolves the outcome.
+ */
+export const REVIEW_AUTO_HIDE_REPORT_THRESHOLD = Number(
+  process.env.REVIEW_AUTO_HIDE_REPORT_THRESHOLD ?? 3,
+);
+
+/** Report statuses that count toward the auto-hide threshold. */
+const ACTIVE_REPORT_STATUSES = ['pending', 'under_review', 'escalated'] as const;
+
+/** Sentinel actor id used for documented, audited automation outcomes. */
+const AUTOMATION_ACTOR = 'automation';
+
 // ─── On-chain review linkage ──────────────────────────────────────────────────
 
 /**
@@ -1245,10 +1261,23 @@ export async function reportReview(
   reasonCode: string,
   details?: string,
 ): Promise<ServiceResponse<Review>> {
-  // Fetch the review to verify it exists and get the target_id for notifications.
+  // ── Policy validation ─────────────────────────────────────────────────────
+  // The reason code must exist in the currently active moderation policy
+  // version (or the documented fallback taxonomy). Rejecting unknown codes
+  // here keeps reports, moderator tooling, and the UI taxonomy in sync.
+  try {
+    const { isValidReportReason } = await import('./moderationPolicy.service.js');
+    if (!(await isValidReportReason(reasonCode))) {
+      return { success: false, error: 'Unsupported report reason code' };
+    }
+  } catch {
+    // Policy lookup failure is non-fatal: fall through and persist the report.
+  }
+
+  // ── Load the review (full row — returned to the caller) ───────────────────
   const { data: existing, error: fetchError } = await supabase
     .from('reviews')
-    .select('id, reviewer_id, target_id, property_id, moderation_state, visibility')
+    .select('*')
     .eq('id', reviewId)
     .single();
 
@@ -1256,27 +1285,82 @@ export async function reportReview(
     return { success: false, error: 'Review not found' };
   }
 
-  const review = existing as {
-    id: string;
-    reviewer_id: string;
-    target_id: string;
-    property_id: string | null;
-    moderation_state: ModerationState;
-    visibility: ReviewVisibility;
-  };
+  const review = existing as Review;
 
   // Cannot report a review that has already been removed.
   if (review.visibility === 'removed') {
     return { success: false, error: 'This review has been removed and cannot be reported' };
   }
 
-  // Update the review's moderation state and flag fields.
+  // ── Deduplicate: one active report per reporter per review ────────────────
+  // The reports table enforces this with a partial unique index; checking
+  // first keeps the threshold count honest (repeat clicks never inflate it)
+  // and avoids surfacing a raw constraint error to the reporter.
+  const { data: dupRow } = await supabase
+    .from('reports')
+    .select('id')
+    .eq('reporter_id', reporterId)
+    .eq('target_type', 'review')
+    .eq('target_id', reviewId)
+    .in('status', [...ACTIVE_REPORT_STATUSES])
+    .maybeSingle();
+
+  if (dupRow) {
+    // Idempotent: acknowledge without writing a second report row.
+    return { success: true, data: review };
+  }
+
+  // ── Persist the report row (auditable evidence of who reported what) ──────
+  const { error: insertError } = await supabase
+    .from('reports')
+    .insert({
+      target_type: 'review',
+      target_id: reviewId,
+      reporter_id: reporterId,
+      reason: reasonCode,
+      details: details ?? null,
+      status: 'pending',
+      dedup_key: `${reporterId}:review:${reviewId}`,
+    });
+
+  if (insertError) {
+    return { success: false, error: insertError.message };
+  }
+
+  // ── Threshold evaluation ────────────────────────────────────────────────────
+  // Count all active reports for this review (the one just inserted included).
+  const { data: activeReports } = await supabase
+    .from('reports')
+    .select('id')
+    .eq('target_type', 'review')
+    .eq('target_id', reviewId)
+    .in('status', [...ACTIVE_REPORT_STATUSES]);
+
+  const activeReportCount = ((activeReports ?? []) as unknown[]).length;
+  const autoHide = activeReportCount >= REVIEW_AUTO_HIDE_REPORT_THRESHOLD;
+
+  const autoHideExplanation =
+    'This review was temporarily hidden pending moderator review because multiple users reported it.';
+
+  // ── Apply the moderation state transition ──────────────────────────────────
+  // Automation may only HIDE a review (visibility: 'hidden'); removal stays a
+  // human-only decision. The threshold outcome is fully attributed: the
+  // reporter action is audited under their own id, and the automated hide is
+  // audited under the sentinel `automation` actor with the count and threshold.
   const { data, error } = await supabase
     .from('reviews')
     .update({
       is_flagged: true,
       flag_reason: reasonCode,
       moderation_state: 'reported',
+      ...(autoHide
+        ? {
+            visibility: 'hidden' as ReviewVisibility,
+            moderation_reason: 'auto_hidden_report_threshold',
+            moderation_policy_code: 'report_threshold',
+            moderation_explanation: autoHideExplanation,
+          }
+        : {}),
     })
     .eq('id', reviewId)
     .select()
@@ -1285,6 +1369,34 @@ export async function reportReview(
   if (error) return { success: false, error: error.message };
 
   const updatedReview = data as Review;
+
+  // ── Audit: reporter action (always) ────────────────────────────────────────
+  try {
+    const { record } = await import('./auditLog.service.js');
+    await record(reporterId, 'review.report', 'review', reviewId, { reasonCode });
+  } catch {
+    // Audit failure is non-blocking
+  }
+
+  // ── Audit + side effects for the automated hide ──────────────────────────
+  if (autoHide) {
+    try {
+      const { record } = await import('./auditLog.service.js');
+      await record(AUTOMATION_ACTOR, 'review.auto_hide', 'review', reviewId, {
+        reportCount: activeReportCount,
+        threshold: REVIEW_AUTO_HIDE_REPORT_THRESHOLD,
+        reasonCode,
+      });
+    } catch {
+      // Audit failure is non-blocking
+    }
+
+    // Hidden reviews leave the rating-eligible set — recompute the aggregate.
+    await recalculateAggregate(updatedReview);
+
+    // Tell the author, with the safe public explanation only.
+    await notifyModerationDecision(updatedReview, 'hidden', autoHideExplanation);
+  }
 
   // Notify moderators via the report_created notification.
   try {

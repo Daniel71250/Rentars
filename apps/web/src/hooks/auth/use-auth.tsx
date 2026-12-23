@@ -17,6 +17,7 @@ interface AuthContextType {
   register: (name: string, email: string, password: string) => Promise<void>;
 }
 
+const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -48,6 +49,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(() => {
+    const token = localStorage.getItem('token');
+    if (token) {
+      void fetch(`${API_URL}/api/v1/push/detach`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'include',
+        keepalive: true,
+      }).then((response) => {
+        if (!response.ok) {
+          console.warn(`[Auth] Could not detach push subscriptions (${response.status})`);
+        }
+      }).catch((err: unknown) => {
+        console.warn('[Auth] Could not detach push subscriptions:', err);
+      });
+    }
+    window.dispatchEvent(new Event('rentars:logout'));
     setUser(null);
     setError(null);
   }, []);

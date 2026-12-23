@@ -6,22 +6,24 @@ import { describe, it, expect, mock, beforeEach } from 'bun:test';
 
 // ── Build a reusable chainable supabase mock ─────────────────────────────────
 
+const queryTraces: Array<Array<{ method: string; args: unknown[] }>> = [];
+
 function chain(result: unknown) {
-  const node: Record<string, unknown> = {
-    select: mock(() => node),
-    insert: mock(() => node),
-    update: mock(() => node),
-    delete: mock(() => node),
-    eq: mock(() => node),
-    not: mock(() => node),
-    or: mock(() => node),
-    order: mock(() => node),
-    // Return node (not a bare Promise) so callers can chain .or() after .limit().
-    // The `then` property makes the node itself thenable so `await node` resolves.
-    limit: mock(() => node),
-    single: mock(async () => result),
-    then: (resolve: (v: unknown) => unknown) => Promise.resolve(result).then(resolve),
-  };
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+  const node: Record<string, unknown> = {};
+  for (const method of ['select', 'insert', 'update', 'delete', 'eq', 'in', 'not', 'or', 'order', 'limit']) {
+    node[method] = mock((...args: unknown[]) => {
+      calls.push({ method, args });
+      return node;
+    });
+  }
+  node.range = mock((...args: unknown[]) => {
+    calls.push({ method: 'range', args });
+    return Promise.resolve(result);
+  });
+  node.single = mock(async () => result);
+  node.then = (resolve: (v: unknown) => unknown) => Promise.resolve(result).then(resolve);
+  queryTraces.push(calls);
   return node;
 }
 
@@ -49,6 +51,7 @@ import {
   getNotifications,
   markAsRead,
   markAllAsRead,
+  deleteNotifications,
   deleteNotification,
   getNotificationsCursor,
   evaluateNotificationPreference,
@@ -328,6 +331,39 @@ describe('notification.service', () => {
       const result = await getNotificationsCursor('u1');
       expect(result.success).toBe(false);
       expect(result.error).toBe('DB error');
+    });
+
+    it('applies account and unread filters within the authenticated user scope', async () => {
+      mockFrom.mockImplementation(() => chain({ data: [], error: null }));
+
+      const result = await getNotificationsCursor('u-account', null, 20, 'account', true);
+      const calls = queryTraces[queryTraces.length - 1];
+
+      expect(result.success).toBe(true);
+      expect(calls).toContainEqual({ method: 'eq', args: ['user_id', 'u-account'] });
+      expect(calls).toContainEqual({ method: 'eq', args: ['category', 'account'] });
+      expect(calls).toContainEqual({ method: 'eq', args: ['read', false] });
+    });
+  });
+
+  describe('deleteNotifications', () => {
+    it('scopes bulk deletion to the user and preserves payment and dispute events', async () => {
+      mockFrom.mockImplementation(() =>
+        chain({ data: [{ id: 'n1' }], error: null }),
+      );
+
+      const result = await deleteNotifications('u1', ['n1', 'n2']);
+      const calls = queryTraces[queryTraces.length - 1];
+
+      expect(result.success).toBe(true);
+      expect(result.data?.deleted).toBe(1);
+      expect(calls).toContainEqual({ method: 'eq', args: ['user_id', 'u1'] });
+      expect(calls).toContainEqual({ method: 'in', args: ['id', ['n1', 'n2']] });
+      expect(calls).toContainEqual({
+        method: 'not',
+        args: ['category', 'in', '("payment","dispute")'],
+      });
+      expect(calls.some((call) => call.method === 'not' && call.args[0] === 'type')).toBe(true);
     });
   });
 });

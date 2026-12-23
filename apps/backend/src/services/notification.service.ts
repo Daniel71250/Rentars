@@ -1,6 +1,7 @@
 import { supabase } from '../config/supabase.js';
 import { emailService } from './email.service.js';
 import { buildPreferenceUrlForUser } from './preferenceToken.js';
+import { stripDisputeInternalFields } from './disputePolicy.js';
 import type { ServiceResponse } from './index.js';
 import { decodeCursor, buildCursorPage } from '../utils/cursor.js';
 import type { PaginatedResult } from '../types/pagination.js';
@@ -160,6 +161,7 @@ export type NotificationType =
   | 'booking_modification_accepted'
   | 'booking_modification_declined'
   | 'payment_received'
+  | 'payment_failed'
   | 'booking_reminder'
   | 'review_requested'
   | 'review_submitted'
@@ -176,7 +178,8 @@ export type NotificationType =
   | 'dispute_decision_recorded'
   | 'dispute_settlement_pending'
   | 'dispute_settlement_completed'
-  | 'dispute_settlement_failed';
+  | 'dispute_settlement_failed'
+  | 'property_updated';
 
 /** Coarse bucket used for filtering the notification list. */
 export type NotificationCategory =
@@ -187,6 +190,7 @@ export type NotificationCategory =
   | 'message'
   | 'moderation'
   | 'social'
+  | 'account'
   | 'system';
 
 export const VALID_NOTIFICATION_CATEGORIES: ReadonlyArray<NotificationCategory> = [
@@ -197,8 +201,23 @@ export const VALID_NOTIFICATION_CATEGORIES: ReadonlyArray<NotificationCategory> 
   'message',
   'moderation',
   'social',
+  'account',
   'system',
 ];
+
+const USER_DELETE_PROTECTED_TYPES = [
+  'payment_received',
+  'payment_failed',
+  'booking_disputed',
+  'dispute_initiated',
+  'dispute_under_review',
+  'dispute_decision_recorded',
+  'dispute_settlement_pending',
+  'dispute_settlement_completed',
+  'dispute_settlement_failed',
+];
+const USER_DELETE_PROTECTED_TYPE_FILTER =
+  `(${USER_DELETE_PROTECTED_TYPES.map((type) => `"${type}"`).join(',')})`;
 
 /**
  * Map a notification type to its coarse category bucket.
@@ -218,6 +237,7 @@ export function categoryForType(type: NotificationType): NotificationCategory {
     case 'booking_modification_declined':
       return 'booking';
     case 'payment_received':
+    case 'payment_failed':
       return 'payment';
     case 'review_requested':
     case 'review_submitted':
@@ -375,6 +395,7 @@ const EMAIL_TEMPLATES: Partial<Record<NotificationType, string>> = {
   system_alert: 'System Alert',
   report_created: 'New Report Submitted',
   message_received: 'New Message',
+  property_updated: 'Property Update — Action May Be Required',
 };
 
 const VALID_NOTIFICATION_TYPES: ReadonlyArray<NotificationType> = [
@@ -388,6 +409,7 @@ const VALID_NOTIFICATION_TYPES: ReadonlyArray<NotificationType> = [
   'booking_modification_accepted',
   'booking_modification_declined',
   'payment_received',
+  'payment_failed',
   'booking_reminder',
   'review_requested',
   'review_submitted',
@@ -405,6 +427,7 @@ const VALID_NOTIFICATION_TYPES: ReadonlyArray<NotificationType> = [
   'dispute_settlement_pending',
   'dispute_settlement_completed',
   'dispute_settlement_failed',
+  'property_updated',
 ];
 
 /**
@@ -1028,17 +1051,53 @@ export async function markAllAsRead(userId: string): Promise<ServiceResponse<voi
 export async function deleteNotification(
   notificationId: string,
   userId: string
-): Promise<ServiceResponse<void>> {
-  const { error } = await supabase
+): Promise<ServiceResponse<boolean>> {
+  const { data, error } = await supabase
     .from('notifications')
     .delete()
     .eq('id', notificationId)
-    .eq('user_id', userId);
+    .eq('user_id', userId)
+    .not('category', 'in', '("payment","dispute")')
+    .not('type', 'in', USER_DELETE_PROTECTED_TYPE_FILTER)
+    .select('id');
 
   if (error) return { success: false, error: error.message };
 
   await invalidateNotificationCache(userId);
-  return { success: true };
+  return { success: true, data: (data ?? []).length > 0 };
+}
+
+/**
+ * Delete user-selected notifications without removing high-priority financial
+ * or dispute records. Ownership is enforced in the same mutation query.
+ */
+export async function deleteNotifications(
+  userId: string,
+  notificationIds: string[],
+): Promise<ServiceResponse<{ deleted: number }>> {
+  if (!userId || !userId.trim()) {
+    return { success: false, error: 'user_id is required' };
+  }
+  if (!Array.isArray(notificationIds) || notificationIds.length === 0) {
+    return { success: false, error: 'notificationIds must be a non-empty array' };
+  }
+  if (notificationIds.length > 500) {
+    return { success: false, error: 'Cannot delete more than 500 notifications at once' };
+  }
+
+  const { data, error } = await supabase
+    .from('notifications')
+    .delete()
+    .eq('user_id', userId)
+    .in('id', notificationIds)
+    .not('category', 'in', '("payment","dispute")')
+    .not('type', 'in', USER_DELETE_PROTECTED_TYPE_FILTER)
+    .select('id');
+
+  if (error) return { success: false, error: error.message };
+
+  await invalidateNotificationCache(userId);
+  return { success: true, data: { deleted: data?.length ?? 0 } };
 }
 
 export async function deleteAllNotifications(userId: string): Promise<ServiceResponse<number>> {
@@ -1049,6 +1108,7 @@ export async function deleteAllNotifications(userId: string): Promise<ServiceRes
     .delete()
     .eq('user_id', userId)
     .not('category', 'in', '("payment","dispute")')
+    .not('type', 'in', USER_DELETE_PROTECTED_TYPE_FILTER)
     .select('id');
 
   if (error) return { success: false, error: error.message };
@@ -1070,13 +1130,21 @@ export async function deleteAllNotifications(userId: string): Promise<ServiceRes
  * guarantees the badge converges to the persisted state after retries and
  * refreshes, and that duplicate realtime events cannot inflate the count.
  */
-export async function getUnreadCount(userId: string): Promise<ServiceResponse<number>> {
-  const { count, error } = await supabase
+export async function getUnreadCount(
+  userId: string,
+  category?: NotificationCategory | null,
+): Promise<ServiceResponse<number>> {
+  let query = supabase
     .from('notifications')
     .select('id', { count: 'exact', head: true })
     .eq('user_id', userId)
     .eq('read', false);
 
+  if (category && VALID_NOTIFICATION_CATEGORIES.includes(category)) {
+    query = query.eq('category', category);
+  }
+
+  const { count, error } = await query;
   if (error) return { success: false, error: error.message };
   return { success: true, data: count ?? 0 };
 }
@@ -1455,31 +1523,10 @@ const DISPUTE_STAGE_NOTIFICATION_TYPE: Record<DisputeTimelineStage, Notification
 };
 
 /**
- * Fields that must never be forwarded to participants from dispute records.
- * Reviewer notes, evidence and internal identifiers stay server-side.
- */
-const DISPUTE_INTERNAL_KEYS = [
-  'evidence',
-  'evidenceUrls',
-  'evidence_urls',
-  'reviewerNotes',
-  'reviewer_notes',
-  'reviewerId',
-  'reviewer_id',
-  'internalNotes',
-  'internal_notes',
-  'adminNotes',
-  'admin_notes',
-  'resolutionNotes',
-  'resolution_notes',
-  'internalNote',
-  'supportLink',
-] as const;
-
-/**
  * Build a participant-safe payload for a dispute timeline notification.
  * Only whitelisted, participant-facing fields are copied; anything else
- * (evidence, reviewer notes, internal identifiers) is dropped.
+ * (evidence, reviewer notes, internal identifiers) is dropped via the shared
+ * dispute policy redaction (`stripDisputeInternalFields`).
  */
 export function buildDisputeTimelinePayload(
   stage: DisputeTimelineStage,
@@ -1511,10 +1558,8 @@ export function buildDisputeTimelinePayload(
     if (input[key] !== undefined) payload[key] = input[key];
   }
 
-  // Defensive: strip any internal keys that slipped through.
-  for (const key of DISPUTE_INTERNAL_KEYS) {
-    delete payload[key];
-  }
+  // Defensive: strip any internal keys that slipped through (shared policy).
+  stripDisputeInternalFields(payload);
 
   return payload;
 }

@@ -7,3 +7,10 @@ export const bulkMarkAsReadSchema = z.object({
     .min(1, 'notificationIds must contain at least one UUID')
     .max(500, 'Cannot mark more than 500 notifications at once'),
 });
+
+export const bulkDeleteNotificationsSchema = z.object({
+  notificationIds: z
+    .array(z.string().uuid('Each notificationId must be a valid UUID'))
+    .min(1, 'notificationIds must contain at least one UUID')
+    .max(500, 'Cannot delete more than 500 notifications at once'),
+});

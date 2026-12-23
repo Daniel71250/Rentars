@@ -29,6 +29,9 @@ export interface ExchangeRates {
   fetched_at: number;
   expires_at: number;
   stale: boolean;
+  freshness?: 'fresh' | 'stale' | 'indicative';
+  indicative?: boolean;
+  provider_error?: string | null;
   supported_currencies: DisplayCurrency[];
 }
 
@@ -141,7 +144,7 @@ export function useCurrency(): UseCurrencyReturn {
     if (_ratesCache && now - _ratesFetchedAt < RATES_MAX_AGE_MS) {
       setRates(_ratesCache);
       setRatesLoading(false);
-      setRatesStale(_ratesCache.stale);
+      setRatesStale(_ratesCache.stale || _ratesCache.freshness !== 'fresh');
       return;
     }
 
@@ -156,7 +159,7 @@ export function useCurrency(): UseCurrencyReturn {
           _ratesCache = data;
           _ratesFetchedAt = Date.now();
           setRates(data);
-          setRatesStale(data.stale);
+          setRatesStale(data.stale || data.freshness !== 'fresh');
         }
       } catch {
         // Keep whatever we have; mark stale
@@ -192,10 +195,10 @@ export function useCurrency(): UseCurrencyReturn {
           maximumFractionDigits: displayCurrency === 'JPY' || displayCurrency === 'KES' ? 0 : 2,
         }).format(converted);
 
-        return `≈ ${formatted} ${displayCurrency}`;
+        return `${rates.indicative || rates.freshness !== 'fresh' ? 'Indicative' : '≈'} ${formatted} ${displayCurrency}`;
       } catch {
         // Intl not available in some environments
-        return `≈ ${converted.toFixed(2)} ${displayCurrency}`;
+        return `${rates.indicative || rates.freshness !== 'fresh' ? 'Indicative' : '≈'} ${converted.toFixed(2)} ${displayCurrency}`;
       }
     },
     [rates, displayCurrency],

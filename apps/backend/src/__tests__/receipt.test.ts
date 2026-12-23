@@ -9,7 +9,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { generateReceiptPdf, fetchReceiptData, calcNights, type ReceiptData } from '../services/receipt.service.js';
-import { pdfStr } from '../utils/pdf.js';
+import { formatAmount, pdfStr } from '../utils/pdf.js';
 
 // ─── Supabase mock ────────────────────────────────────────────────────────────
 // fetchReceiptData queries:
@@ -388,5 +388,33 @@ describe('generateReceiptPdf() — PDF text escaping', () => {
     expect(pdfStr('say (hi)')).toBe('say \\(hi\\)');
     expect(pdfStr('back\\slash')).toBe('back\\\\slash');
     expect(pdfStr('(both) \\ combined')).toBe('\\(both\\) \\\\ combined');
+  });
+});
+
+describe('generateReceiptPdf() — refunds and optional fields', () => {
+  it('renders partial refunds and the net charged amount', () => {
+    const text = generateReceiptPdf({
+      ...RECEIPT_DATA,
+      refundedAmount: 50,
+    }).toString('latin1');
+    expect(text).toContain('Refunded');
+    expect(text).toContain('-50.00 USDC');
+    expect(text).toContain('370.00 USDC');
+  });
+
+  it('renders missing optional blockchain fields without a blockchain section', () => {
+    const text = generateReceiptPdf({
+      ...RECEIPT_DATA,
+      escrowId: undefined,
+      onChainId: undefined,
+      txHash: undefined,
+      tenantName: undefined,
+    }).toString('latin1');
+    expect(text).not.toContain('Blockchain Reference');
+  });
+
+  it('formats internationalized amounts deterministically', () => {
+    expect(formatAmount(1234.5, 'EUR', 'de-DE')).toContain('1.234');
+    expect(formatAmount(null, 'EUR', 'de-DE')).toBe('—');
   });
 });

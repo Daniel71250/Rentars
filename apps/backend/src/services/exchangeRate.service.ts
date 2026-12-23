@@ -16,6 +16,8 @@
  */
 
 import * as cache from './cache.service.js';
+import { env } from '../config/env.js';
+import { exchangeRateProviderFailuresTotal, exchangeRateSnapshotsTotal, incCounter } from '../middleware/metrics.middleware.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -99,6 +101,7 @@ export type ConversionRoundingMode = typeof CONVERSION_ROUNDING_MODE;
  *    never be used for payment-critical calculations.
  */
 export type RateFreshness = 'fresh' | 'stale' | 'indicative';
+export type ExchangeRateFreshness = RateFreshness;
 
 /** Classified provider failure reasons. */
 export type ProviderErrorKind =
@@ -178,15 +181,16 @@ export interface ConversionDetails {
  * How long (seconds) to keep rates in Redis.
  * Overrideable via EXCHANGE_RATE_CACHE_TTL env var.
  */
-const CACHE_TTL_SECONDS = Number(process.env.EXCHANGE_RATE_CACHE_TTL ?? 300); // 5 min default
+const CACHE_TTL_SECONDS = 300;
 
 /**
  * Maximum age (seconds) of a rate that may be used for payment-critical quote
  * creation.  Overrideable via EXCHANGE_RATE_MAX_QUOTE_AGE_SECONDS.
  */
-const MAX_QUOTE_AGE_SECONDS = Number(
-  process.env.EXCHANGE_RATE_MAX_QUOTE_AGE_SECONDS ?? 300,
-);
+const MAX_QUOTE_AGE_SECONDS = env.EXCHANGE_RATE_MAX_AGE_SECONDS;
+const DISPLAY_MAX_AGE_SECONDS = env.EXCHANGE_RATE_DISPLAY_MAX_AGE_SECONDS;
+const STALE_FALLBACK = env.EXCHANGE_RATE_STALE_FALLBACK;
+const PROVIDER_TIMEOUT_MS = env.EXCHANGE_RATE_PROVIDER_TIMEOUT_MS;
 
 /** Redis key for the cached rates object. */
 const CACHE_KEY = 'exchange_rates:usdc';
@@ -225,7 +229,7 @@ async function fetchFreshRates(): Promise<ExchangeRates> {
   try {
     res = await fetch(API_URL, {
       headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(8_000),
+      signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
     });
   } catch (err) {
     const isTimeout =
@@ -443,7 +447,13 @@ export async function getExchangeRates(): Promise<ExchangeRates> {
   try {
     const cached = await cache.get<ExchangeRates>(CACHE_KEY);
     if (cached) {
-      return annotateFreshness(cached);
+      const annotated = annotateFreshness(cached);
+      if (!annotated.stale) {
+        incCounter(exchangeRateSnapshotsTotal, { freshness: 'fresh' });
+        return annotated;
+      }
+      // A stale primary cache is a revalidate opportunity, not a terminal
+      // response. Try upstream before deciding on the fallback policy.
     }
   } catch {
     // Redis unavailable — fall through
@@ -456,6 +466,7 @@ export async function getExchangeRates(): Promise<ExchangeRates> {
     await cache.set(CACHE_KEY, fresh, CACHE_TTL_SECONDS).catch(() => {});
     await cache.set(LAST_KNOWN_KEY, fresh, 7 * 24 * 60 * 60).catch(() => {});
     inProcessCache = fresh;
+    incCounter(exchangeRateSnapshotsTotal, { freshness: 'fresh' });
     return annotateFreshness(fresh);
   } catch (err) {
     const kind = err instanceof ExchangeRateProviderError ? err.kind : 'network_error';
@@ -463,6 +474,7 @@ export async function getExchangeRates(): Promise<ExchangeRates> {
       `[ExchangeRateService] Upstream fetch failed (${kind}):`,
       err instanceof Error ? err.message : err,
     );
+    incCounter(exchangeRateProviderFailuresTotal, { kind });
     return fallbackRates(kind);
   }
 }
@@ -494,7 +506,12 @@ async function fallbackRates(providerError: ProviderErrorKind): Promise<Exchange
   try {
     const lastKnown = await cache.get<ExchangeRates>(LAST_KNOWN_KEY);
     if (lastKnown) {
+      const age = rateAgeSeconds(lastKnown);
+      if (STALE_FALLBACK === 'unavailable' || age > DISPLAY_MAX_AGE_SECONDS) {
+        throw new ExchangeRatesUnavailableError(providerError);
+      }
       console.warn('[ExchangeRateService] Returning stale last-known rates');
+      incCounter(exchangeRateSnapshotsTotal, { freshness: 'indicative' });
       return {
         ...lastKnown,
         freshness: 'stale',
@@ -510,7 +527,12 @@ async function fallbackRates(providerError: ProviderErrorKind): Promise<Exchange
 
   // 3b. Stale in-process fallback
   if (inProcessCache) {
+    const age = rateAgeSeconds(inProcessCache);
+    if (STALE_FALLBACK === 'unavailable' || age > DISPLAY_MAX_AGE_SECONDS) {
+      throw new ExchangeRatesUnavailableError(providerError);
+    }
     console.warn('[ExchangeRateService] Returning stale in-process rates');
+    incCounter(exchangeRateSnapshotsTotal, { freshness: 'indicative' });
     return {
       ...inProcessCache,
       freshness: 'stale',
@@ -522,8 +544,12 @@ async function fallbackRates(providerError: ProviderErrorKind): Promise<Exchange
   }
 
   // 4. Last resort — fabricated 1:1 anchor, explicitly indicative only
+  if (STALE_FALLBACK === 'unavailable') {
+    throw new ExchangeRatesUnavailableError(providerError);
+  }
   const now = Date.now();
   console.warn('[ExchangeRateService] Returning indicative fallback rates');
+  incCounter(exchangeRateSnapshotsTotal, { freshness: 'indicative' });
   return {
     base: 'USDC',
     rates: Object.fromEntries(
@@ -539,6 +565,28 @@ async function fallbackRates(providerError: ProviderErrorKind): Promise<Exchange
     indicative: true,
     provider_error: providerError,
   };
+}
+
+export class ExchangeRatesUnavailableError extends Error {
+  readonly kind: 'rates_unavailable';
+  readonly providerError: ProviderErrorKind;
+
+  constructor(providerError: ProviderErrorKind) {
+    super('Exchange rates are unavailable; no display or payment rate can be trusted');
+    this.name = 'ExchangeRatesUnavailableError';
+    this.kind = 'rates_unavailable';
+    this.providerError = providerError;
+  }
+}
+
+export function classifyProviderError(error: unknown): ProviderErrorKind {
+  if (error instanceof ExchangeRateProviderError) return error.kind;
+  if (error instanceof ExchangeRatesUnavailableError) return error.providerError;
+  const message = error instanceof Error ? error.message : String(error);
+  if (/timeout|timed out|abort/i.test(message)) return 'timeout';
+  if (/invalid json|malformed|missing rates/i.test(message)) return 'malformed_response';
+  if (/503|502|504|upstream/i.test(message)) return 'upstream_failure';
+  return 'network_error';
 }
 
 /**
@@ -599,11 +647,18 @@ export function rateAgeSeconds(rates: ExchangeRates): number {
  * Called by the background refresh task; also useful in tests.
  */
 export async function refreshExchangeRates(): Promise<ExchangeRates> {
-  const fresh = await fetchFreshRates();
-  await cache.set(CACHE_KEY, fresh, CACHE_TTL_SECONDS).catch(() => {});
-  await cache.set(LAST_KNOWN_KEY, fresh, 7 * 24 * 60 * 60).catch(() => {});
-  inProcessCache = fresh;
-  return annotateFreshness(fresh);
+  try {
+    const fresh = await fetchFreshRates();
+    await cache.set(CACHE_KEY, fresh, CACHE_TTL_SECONDS).catch(() => {});
+    await cache.set(LAST_KNOWN_KEY, fresh, 7 * 24 * 60 * 60).catch(() => {});
+    inProcessCache = fresh;
+    incCounter(exchangeRateSnapshotsTotal, { freshness: 'fresh' });
+    return annotateFreshness(fresh);
+  } catch (err) {
+    const kind = err instanceof ExchangeRateProviderError ? err.kind : classifyProviderError(err);
+    incCounter(exchangeRateProviderFailuresTotal, { kind });
+    throw err;
+  }
 }
 
 /**

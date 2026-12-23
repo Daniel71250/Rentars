@@ -3,13 +3,24 @@ import type { AuthRequest } from '../middleware/auth.middleware.js';
 import {
   sendMessage,
   getConversation,
+  getThread,
   markMessageRead,
+  markThreadRead,
+  attachThreadFile,
+  getAttachment,
   reportMessage,
   getReportedMessageEvidence,
 } from '../services/message.service.js';
+import { MESSAGE_REPORT_REASONS } from '../validators/message.validator.js';
 
 const NOT_FOUND_ERROR = 'Conversation not found';
 
+/**
+ * Authorization failures all collapse to one non-enumerating 404 body. The
+ * caller cannot distinguish "thread does not exist", "you are not a
+ * participant", and "the account was deleted", so a thread, message, or
+ * attachment id can never be probed for existence.
+ */
 function isNotFoundError(error: string | undefined): boolean {
   return (
     error === 'Conversation not found' ||
@@ -17,6 +28,19 @@ function isNotFoundError(error: string | undefined): boolean {
     error === 'Message not found' ||
     error === 'Not authorized'
   );
+}
+
+/**
+ * Fail a read request without echoing internals. Read paths return the same
+ * uniform body for an authorization failure and for an infrastructure failure
+ * so error responses never disclose whether a thread exists.
+ */
+function failRead(res: Response, error: string | undefined): void {
+  if (isNotFoundError(error)) {
+    res.status(404).json({ error: NOT_FOUND_ERROR });
+    return;
+  }
+  res.status(500).json({ error: 'Failed to load conversation' });
 }
 
 export async function sendMessageHandler(req: AuthRequest, res: Response): Promise<void> {
@@ -59,11 +83,38 @@ export async function getConversationHandler(req: AuthRequest, res: Response): P
   const result = await getConversation(userId, otherUserId, propertyId);
 
   if (!result.success) {
-    if (isNotFoundError(result.error)) {
-      res.status(404).json({ error: NOT_FOUND_ERROR });
-      return;
-    }
-    res.status(500).json({ error: result.error });
+    failRead(res, result.error);
+    return;
+  }
+
+  res.json(result.data);
+}
+
+/**
+ * GET /api/v1/messages/threads/:threadId
+ *
+ * A thread id alone is not authorization: the service resolves the thread from
+ * trusted storage and requires the authenticated user to already participate in
+ * it. Non-participants receive the same 404 as a caller probing a thread that
+ * does not exist.
+ */
+export async function getThreadHandler(req: AuthRequest, res: Response): Promise<void> {
+  const userId = req.userId;
+  if (!userId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const { threadId } = req.params;
+  if (!threadId || typeof threadId !== 'string') {
+    res.status(400).json({ error: 'threadId is required' });
+    return;
+  }
+
+  const result = await getThread(userId, threadId);
+
+  if (!result.success) {
+    failRead(res, result.error);
     return;
   }
 
@@ -91,13 +142,120 @@ export async function markReadHandler(req: AuthRequest, res: Response): Promise<
   res.json(result.data);
 }
 
-const ALLOWED_REPORT_REASONS = new Set([
-  'spam',
-  'harassment',
-  'unsafe_payment_solicitation',
-  'fraud',
-  'other',
-]);
+/**
+ * PATCH /api/v1/messages/threads/:threadId/read
+ *
+ * Marks every currently-unread message addressed to the caller in one thread.
+ * The actor is taken from the authenticated session — the request carries no
+ * identity — and the write is scoped to rows the caller is the recipient of,
+ * so it can never mark another user's messages read.
+ */
+export async function markThreadReadHandler(req: AuthRequest, res: Response): Promise<void> {
+  const userId = req.userId;
+  if (!userId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const { threadId } = req.params;
+  if (!threadId || typeof threadId !== 'string') {
+    res.status(400).json({ error: 'threadId is required' });
+    return;
+  }
+
+  const result = await markThreadRead(userId, threadId);
+
+  if (!result.success) {
+    if (isNotFoundError(result.error)) {
+      res.status(404).json({ error: NOT_FOUND_ERROR });
+      return;
+    }
+    res.status(400).json({ error: result.error });
+    return;
+  }
+
+  res.json(result.data);
+}
+
+/**
+ * POST /api/v1/messages/threads/:threadId/attachments
+ *
+ * Body is validated by `attachThreadFileSchema` before this runs. The
+ * participant check happens inside the service against the resolved thread, so
+ * an attachment can never be bound to a thread the caller cannot read, and a
+ * caller-supplied `messageId` is verified to belong to that same thread.
+ */
+export async function uploadAttachmentHandler(req: AuthRequest, res: Response): Promise<void> {
+  const userId = req.userId;
+  if (!userId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const { threadId } = req.params;
+  if (!threadId || typeof threadId !== 'string') {
+    res.status(400).json({ error: 'threadId is required' });
+    return;
+  }
+
+  const { messageId, fileName, contentType, sizeBytes, storagePath } = req.body ?? {};
+
+  const result = await attachThreadFile(userId, threadId, {
+    messageId,
+    fileName,
+    contentType,
+    sizeBytes,
+    storagePath,
+  });
+
+  if (!result.success) {
+    if (isNotFoundError(result.error)) {
+      res.status(404).json({ error: NOT_FOUND_ERROR });
+      return;
+    }
+    res.status(400).json({ error: result.error });
+    return;
+  }
+
+  res.status(201).json(result.data);
+}
+
+/**
+ * GET /api/v1/messages/attachments/:attachmentId
+ *
+ * Returns durable metadata plus a short-lived signed URL. Access is decided by
+ * thread participation, and a refusal is indistinguishable from a missing
+ * attachment so ids cannot be enumerated.
+ */
+export async function getAttachmentHandler(req: AuthRequest, res: Response): Promise<void> {
+  const userId = req.userId;
+  if (!userId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const { attachmentId } = req.params;
+  if (!attachmentId || typeof attachmentId !== 'string') {
+    res.status(400).json({ error: 'attachmentId is required' });
+    return;
+  }
+
+  const result = await getAttachment(userId, attachmentId);
+
+  if (!result.success) {
+    failRead(res, result.error);
+    return;
+  }
+
+  res.json(result.data);
+}
+
+/**
+ * Report reasons accepted by the controller. Shared with the request validator
+ * so the app layer and the `abuse_reports.reason` CHECK constraint can never
+ * drift apart — a reason that passes validation is always storable.
+ */
+const ALLOWED_REPORT_REASONS = new Set<string>(MESSAGE_REPORT_REASONS);
 
 const MAX_REPORT_DETAILS_LENGTH = 1000;
 
@@ -168,7 +326,9 @@ export async function getMessageEvidenceHandler(req: AuthRequest, res: Response)
     return;
   }
 
-  const result = await getReportedMessageEvidence(reviewerId, reportId);
+  // Signature is (reportId, reviewerId) — the report must be resolved first so
+  // the reviewer's role can be checked against it.
+  const result = await getReportedMessageEvidence(reportId, reviewerId);
 
   if (!result.success) {
     // Map authorization failures to 403/404 without leaking message existence.
