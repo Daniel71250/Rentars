@@ -7,6 +7,7 @@ import { rateLimitStore } from '@/services/rateLimitStore.service.js';
 import { rateLimitMetrics } from '@/services/rateLimitMetrics.service.js';
 import { redisKey } from '@/config/redisKeys.js';
 import { getClientIp } from '@/utils/trustProxy.js';
+import { redisDegradation } from '@/services/redisDegradation.service.js';
 
 export interface AuthRequest extends Request {
   userId?: string;
@@ -138,17 +139,29 @@ const useRedis = !!process.env.REDIS_URL;
 type Limiter = RateLimiterRedis | RateLimiterMemory;
 
 /**
- * Build the namespaced Redis key prefix for an endpoint/identity pair. Key
- * layout is centralised in `redisKeys.redisKey` so every instance (and every
- * endpoint class) shares the same key shape across the fleet.
+ * Bounded timeout for a single limiter round-trip. Without this, a hung Redis
+ * connection would stall every rate-limited request indefinitely.
  */
-function endpointKeyPrefix(endpoint: EndpointClass, identity: IdentityClass): string {
-  return redisKey('ratelimit', endpoint, identity);
-}
+const LIMITER_TIMEOUT_MS = Number(process.env.RATE_LIMIT_REDIS_TIMEOUT_MS ?? 1000);
 
-/** Namespaced prefix for an ad-hoc limiter namespace (booking, exports, …). */
-function customKeyPrefix(namespace: string): string {
-  return redisKey('ratelimit', 'custom', namespace);
+/**
+ * Rate limits are a security control: when Redis is configured but unavailable
+ * we fail closed instead of silently falling back to a per-instance in-memory
+ * limiter (which would disable cross-instance abuse controls).
+ */
+function buildRedisLimiter(
+  keyPrefix: string,
+  points: number,
+  durationSeconds: number,
+): RateLimiterRedis {
+  return new RateLimiterRedis({
+    storeClient: redisClient,
+    keyPrefix,
+    points,
+    durationSeconds,
+    // Fail closed on store errors rather than bypassing the limit.
+    insuranceLimiter: undefined,
+  });
 }
 
 /**
@@ -159,18 +172,96 @@ function customKeyPrefix(namespace: string): string {
 function buildLimiter(policy: RateLimitPolicy): Limiter {
   const keyPrefix = endpointKeyPrefix(policy.endpoint, policy.identity);
   if (useRedis) {
-    return new RateLimiterRedis({
-      storeClient: redisClient,
-      keyPrefix,
-      points: policy.points,
-      duration: policy.durationSeconds,
-    });
+    return buildRedisLimiter(keyPrefix, policy.points, policy.durationSeconds);
   }
   return new RateLimiterMemory({
     keyPrefix,
     points: policy.points,
     duration: policy.durationSeconds,
   });
+}
+
+/**
+ * Distinguish a genuine rate-limit rejection (429) from a store failure.
+ * `rate-limiter-flexible` rejects with a `RateLimiterRes` object for a real
+ * limit breach, and with an `Error` (or undefined) when the store is down.
+ */
+function isRateLimitRejection(limiterRes: unknown): boolean {
+  return (
+    typeof limiterRes === 'object' &&
+    limiterRes !== null &&
+    'consumedPoints' in limiterRes &&
+    !(limiterRes instanceof Error)
+  );
+}
+
+/**
+ * Fail-closed response for security rate limits when the backing store is
+ * unavailable. We never fabricate a successful consume, and we never silently
+ * bypass the limit.
+ */
+function handleStoreUnavailable(
+  req: Request,
+  res: Response,
+  scope: string,
+  error: unknown,
+): void {
+  redisDegradation.recordFailure('rateLimit', error);
+  loggingService.logBlockchainOperation(
+    'rate_limit_store_unavailable',
+    { scope, route: req.path, method: req.method },
+    undefined,
+    'Rate limit store unavailable; failing closed.',
+  );
+  res.setHeader('Retry-After', '5');
+  res.status(503).json({
+    error: {
+      code: 'RATE_LIMIT_UNAVAILABLE',
+      message: 'Rate limiting is temporarily unavailable. Please try again shortly.',
+      details: { retryAfter: 5 },
+    },
+  });
+}
+
+/**
+ * Consume a point from a limiter with a bounded timeout, routing rejections
+ * and store failures to the correct handler.
+ */
+function consumeWithPolicy(
+  limiter: Limiter,
+  key: string,
+  req: Request,
+  res: Response,
+  next: NextFunction,
+  scope: string,
+  rawIdentity: string,
+  rejectionMessage: string,
+): void {
+  const consumePromise = limiter.consume(key);
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error('rate limiter store timeout')),
+      LIMITER_TIMEOUT_MS,
+    );
+    // Do not keep the event loop alive for the timeout.
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+
+  Promise.race([consumePromise, timeoutPromise])
+    .then((limiterRes) => {
+      redisDegradation.recordSuccess('rateLimit');
+      setRateLimitHeaders(res, limiterRes);
+      next();
+    })
+    .catch((limiterRes) => {
+      if (isRateLimitRejection(limiterRes)) {
+        redisDegradation.recordSuccess('rateLimit');
+        void handleRejection(req, res, limiterRes, scope, rawIdentity, rejectionMessage);
+        return;
+      }
+      // Store failure (Redis down, timeout, etc.) — fail closed.
+      handleStoreUnavailable(req, res, scope, limiterRes);
+    });
 }
 
 const limiterCache = new Map<string, Limiter>();
@@ -228,11 +319,19 @@ async function getProgressiveDelay(
 ): Promise<number> {
   if (process.env.NODE_ENV === 'test') return 0;
   const failureCountKey = `${storeKey}:failures`;
-  const failureCount = await redisClient.incr(failureCountKey);
+  let failureCount: number;
+  try {
+    failureCount = await redisClient.incr(failureCountKey);
 
-  // Set expiry on failure counter if first failure
-  if (failureCount === 1) {
-    await redisClient.expire(failureCountKey, 3600); // 1 hour
+    // Set expiry on failure counter if first failure
+    if (failureCount === 1) {
+      await redisClient.expire(failureCountKey, 3600); // 1 hour
+    }
+  } catch (error) {
+    // Progressive delay is a hardening measure, not a security control: if the
+    // store is unavailable we still reject the request, just without the delay.
+    redisDegradation.recordFailure('rateLimit', error);
+    return 0;
   }
 
   // Progressive delays: 0ms, 100ms, 500ms, 1s, 2s, 5s, 10s...
@@ -347,15 +446,7 @@ export function createRateLimiter(
     const { identity, key } = resolveIdentity(req);
     const limiter = identity === 'user' ? userLimiter : ipLimiter;
 
-    limiter
-      .consume(key)
-      .then((limiterRes) => {
-        setRateLimitHeaders(res, limiterRes);
-        next();
-      })
-      .catch((limiterRes) => {
-        handleRejection(req, res, limiterRes, endpoint, key, rejectionMessage);
-      });
+    consumeWithPolicy(limiter, key, req, res, next, endpoint, key, rejectionMessage);
   };
 }
 
@@ -433,12 +524,7 @@ export function createReportTargetRateLimiter({
   const namespacedPrefix = customKeyPrefix(`report_target_${targetType}_${targetHash}`);
 
   const limiter: RateLimiterRedis | RateLimiterMemory = useRedis
-    ? new RateLimiterRedis({
-        storeClient: redisClient,
-        keyPrefix: namespacedPrefix,
-        points: max,
-        duration: durationSeconds,
-      })
+    ? buildRedisLimiter(namespacedPrefix, max, durationSeconds)
     : new RateLimiterMemory({ keyPrefix: namespacedPrefix, points: max, duration: durationSeconds });
 
   return function reportTargetRateLimiterMiddleware(
@@ -451,22 +537,16 @@ export function createReportTargetRateLimiter({
     }
     const { key } = resolveIdentity(req);
 
-    limiter
-      .consume(key)
-      .then((limiterRes) => {
-        setRateLimitHeaders(res, limiterRes);
-        next();
-      })
-      .catch((limiterRes) => {
-        handleRejection(
-          req,
-          res,
-          limiterRes,
-          `report:target:${targetType}`,
-          key,
-          'You have already reported this item recently. Please wait before submitting again.',
-        );
-      });
+    consumeWithPolicy(
+      limiter,
+      key,
+      req,
+      res,
+      next,
+      `report:target:${targetType}`,
+      key,
+      'You have already reported this item recently. Please wait before submitting again.',
+    );
   };
 }
 
@@ -506,12 +586,7 @@ export function createUserRateLimiter({
   const namespacedPrefix = customKeyPrefix(keyPrefix);
 
   const limiter: RateLimiterRedis | RateLimiterMemory = useRedis
-    ? new RateLimiterRedis({
-        storeClient: redisClient,
-        keyPrefix: namespacedPrefix,
-        points: max,
-        duration: durationSeconds,
-      })
+    ? buildRedisLimiter(namespacedPrefix, max, durationSeconds)
     : new RateLimiterMemory({ keyPrefix: namespacedPrefix, points: max, duration: durationSeconds });
 
   return function userRateLimiterMiddleware(
@@ -525,22 +600,16 @@ export function createUserRateLimiter({
     // Prefer authenticated user id; fall back to IP for unauthenticated callers.
     const rawIdentity = req.user?.id ?? req.userId ?? req.ip ?? 'unknown';
 
-    limiter
-      .consume(rawIdentity)
-      .then((limiterRes) => {
-        setRateLimitHeaders(res, limiterRes);
-        next();
-      })
-      .catch((limiterRes) => {
-        handleRejection(
-          req,
-          res,
-          limiterRes,
-          keyPrefix,
-          rawIdentity,
-          'Too many booking requests. Please slow down and try again later.',
-        );
-      });
+    consumeWithPolicy(
+      limiter,
+      rawIdentity,
+      req,
+      res,
+      next,
+      keyPrefix,
+      rawIdentity,
+      'Too many booking requests. Please slow down and try again later.',
+    );
   };
 }
 
@@ -561,12 +630,7 @@ export function createTargetRateLimiter(
   const policy = DEFAULT_TARGET_POLICIES[action];
   const keyPrefix = redisKeys.rateLimitCustom(`target:${action}`);
   const limiter: Limiter = useRedis
-    ? new RateLimiterRedis({
-        storeClient: redisClient,
-        keyPrefix,
-        points: policy.points,
-        duration: policy.durationSeconds,
-      })
+    ? buildRedisLimiter(keyPrefix, policy.points, policy.durationSeconds)
     : new RateLimiterMemory({ keyPrefix, points: policy.points, duration: policy.durationSeconds });
 
   const rejectionMessage =
@@ -583,15 +647,16 @@ export function createTargetRateLimiter(
     const { key } = resolveIdentity(req);
     const limiterKey = `${key}:target:${hashIdentity(String(targetId))}`;
 
-    limiter
-      .consume(limiterKey)
-      .then((limiterRes) => {
-        setRateLimitHeaders(res, limiterRes);
-        next();
-      })
-      .catch((limiterRes) => {
-        handleRejection(req, res, limiterRes, `target:${action}`, limiterKey, rejectionMessage);
-      });
+    consumeWithPolicy(
+      limiter,
+      limiterKey,
+      req,
+      res,
+      next,
+      `target:${action}`,
+      limiterKey,
+      rejectionMessage,
+    );
   };
 }
 

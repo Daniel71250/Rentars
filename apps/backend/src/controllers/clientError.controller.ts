@@ -4,6 +4,7 @@ import { loggingService } from '@/services/logging.service.js';
 import { structuredLog } from '@/middleware/logging.middleware.js';
 import { incCounter, clientErrorsTotal } from '@/middleware/metrics.middleware.js';
 import type { RequestWithId } from '@/middleware/logging.middleware.js';
+import { getRequestId } from '@/middleware/error.middleware.js';
 
 /**
  * Zod schema for the client-error payload.
@@ -57,9 +58,10 @@ export async function receiveClientError(req: Request, res: Response): Promise<v
     stack,
   } = parsed.data;
 
-  // Use the server-assigned request-ID if the client didn't supply one
-  const serverRequestId = (req as RequestWithId).requestId;
-  const correlationId = clientRequestId ?? serverRequestId;
+  // Prefer the server-assigned request-ID so correlation IDs cannot be spoofed
+  // by the client; fall back to the client-supplied value only when absent.
+  const serverRequestId = (req as RequestWithId).requestId ?? getRequestId(req);
+  const correlationId = serverRequestId ?? clientRequestId;
   const contextLabel = context ?? 'unknown';
   // Truncate again server-side: the payload bound is a contract, not a trust anchor.
   const boundedStack = stack ? stack.slice(0, 1000) : undefined;
@@ -91,17 +93,24 @@ export async function receiveClientError(req: Request, res: Response): Promise<v
         href: href ?? '',
         digest: digest ?? '',
         correlationId: correlationId ?? '',
-        stack: boundedStack ?? '',
         reportedAt: timestamp ?? new Date().toISOString(),
       },
       undefined,
       message,
     );
-  } catch {
-    // Swallow persistence/logging failures: answering 204 without throwing
-    // keeps the reporting path free of feedback loops.
+  } catch (err) {
+    // Never leak persistence/provider details to the client; log server-side only.
+    structuredLog({
+      level: 'error',
+      message: 'Failed to persist client error report',
+      timestamp: new Date().toISOString(),
+      requestId: correlationId,
+      source: 'browser',
+      context: contextLabel,
+      error: err instanceof Error ? err.message : 'unknown',
+    });
   }
 
-  // Always 204 — consistent response prevents enumeration
+  // Always 204 — consistent response prevents enumeration and exposes no internals
   res.status(204).end();
 }

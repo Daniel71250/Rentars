@@ -10,33 +10,127 @@ export const RATE_LIMIT_KEY_PREFIX = process.env.REDIS_KEY_PREFIX
   ? `${process.env.REDIS_KEY_PREFIX}:rl:`
   : 'rl:';
 
+/**
+ * Structured connection state so consumers (cache vs. rate limiter) can tell
+ * an unavailable Redis apart from one that is actively reconnecting.
+ */
+export type RedisConnectionState =
+  | 'unavailable'
+  | 'connecting'
+  | 'reconnecting'
+  | 'ready'
+  | 'closed';
+
+let connectionState: RedisConnectionState = 'unavailable';
+let lastErrorAt: number | null = null;
+let lastReadyAt: number | null = null;
+let reconnectAttempts = 0;
+
+export function getRedisConnectionState(): RedisConnectionState {
+  return connectionState;
+}
+
+export interface RedisHealthSnapshot {
+  state: RedisConnectionState;
+  /** True only when the client is connected and ready to serve commands. */
+  healthy: boolean;
+  /** True when the client is actively trying to re-establish the connection. */
+  reconnecting: boolean;
+  reconnectAttempts: number;
+  lastErrorAt: number | null;
+  lastReadyAt: number | null;
+}
+
+export function getRedisHealth(): RedisHealthSnapshot {
+  return {
+    state: connectionState,
+    healthy: connectionState === 'ready',
+    reconnecting: connectionState === 'reconnecting' || connectionState === 'connecting',
+    reconnectAttempts,
+    lastErrorAt,
+    lastReadyAt,
+  };
+}
+
 export const redisClient = createClient({
   url: redisUrl,
   // Retry with capped exponential backoff so a transient Redis outage does not
   // permanently break a node in a multi-instance deployment.
   socket: {
     reconnectStrategy: (retries: number) => {
+      reconnectAttempts = retries;
       if (retries > 20) {
         console.error('[redis] Max reconnect attempts reached');
+        connectionState = 'unavailable';
         return new Error('Redis reconnect attempts exhausted');
       }
+      connectionState = 'reconnecting';
       return Math.min(retries * 100, 3000);
     },
     connectTimeout: 5000,
   },
 });
 
-redisClient.on('error', (err) => console.error('[redis] Client error:', err));
-redisClient.on('connect', () => console.log('[redis] Connected'));
-redisClient.on('reconnecting', () => console.log('[redis] Reconnecting...'));
+redisClient.on('error', (err) => {
+  lastErrorAt = Date.now();
+  if (connectionState === 'ready') {
+    connectionState = 'unavailable';
+  }
+  console.error('[redis] Client error:', err);
+});
+redisClient.on('connect', () => {
+  connectionState = 'connecting';
+  console.log('[redis] Connected');
+});
+redisClient.on('ready', () => {
+  connectionState = 'ready';
+  reconnectAttempts = 0;
+  lastReadyAt = Date.now();
+});
+redisClient.on('reconnecting', () => {
+  connectionState = 'reconnecting';
+  console.log('[redis] Reconnecting...');
+});
+redisClient.on('end', () => {
+  connectionState = 'closed';
+});
 
 let connected = false;
 
 export async function connectRedis(): Promise<void> {
-  if (connected) return;
-  await redisClient.connect();
+  if (connected && redisClient.isReady) return;
+  if (connected && !redisClient.isReady) {
+    // The client was connected before but the socket dropped; node-redis
+    // reconnects automatically, so just wait for readiness instead of calling
+    // connect() again (which would throw).
+    await withTimeout(
+      new Promise<void>((resolve, reject) => {
+        if (redisClient.isReady) return resolve();
+        const onReady = () => {
+          cleanup();
+          resolve();
+        };
+        const onEnd = () => {
+          cleanup();
+          reject(new Error('Redis connection closed'));
+        };
+        const cleanup = () => {
+          redisClient.off('ready', onReady);
+          redisClient.off('end', onEnd);
+        };
+        redisClient.once('ready', onReady);
+        redisClient.once('end', onEnd);
+      }),
+      REDIS_CONNECT_TIMEOUT_MS,
+    );
+    return;
+  }
+  connectionState = 'connecting';
+  await withTimeout(redisClient.connect(), REDIS_CONNECT_TIMEOUT_MS);
   connected = true;
 }
+
+const REDIS_CONNECT_TIMEOUT_MS = 3000;
 
 const REDIS_PING_TIMEOUT_MS = 1500;
 
@@ -123,6 +217,12 @@ export async function incrementRateLimitCounter(
     if (!Number.isFinite(ttlMs) || ttlMs < 0) {
       ttlMs = windowMs;
     }
+    if (!Number.isFinite(count) || count <= 0) {
+      // Never fabricate a successful increment; treat a malformed reply as an
+      // unavailable store so callers apply their fail-closed policy.
+      console.error('[redis] incrementRateLimitCounter returned malformed result');
+      return null;
+    }
     return { count, ttlMs };
   } catch (err) {
     console.error('[redis] incrementRateLimitCounter failed:', err);
@@ -164,12 +264,14 @@ export async function getRateLimitCounter(
  *
  * @param key Logical counter key (prefix is applied automatically)
  */
-export async function resetRateLimitCounter(key: string): Promise<void> {
+export async function resetRateLimitCounter(key: string): Promise<boolean> {
   const fullKey = `${RATE_LIMIT_KEY_PREFIX}${key}`;
   try {
     await withTimeout(connectRedis(), REDIS_OP_TIMEOUT_MS);
     await withTimeout(redisClient.del(fullKey), REDIS_OP_TIMEOUT_MS);
+    return true;
   } catch (err) {
     console.error('[redis] resetRateLimitCounter failed:', err);
+    return false;
   }
 }
