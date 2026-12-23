@@ -2,15 +2,25 @@
 
 import { useState } from 'react';
 import Link from 'next/link';
+import dynamic from 'next/dynamic';
 import { useAuth } from '@/hooks/auth/use-auth';
-import { WalletAuthButton } from '@/components/auth/WalletAuthButton';
 import { ThemeToggle } from '@/components/shared/theme-toggle';
 import { LocaleSwitcher } from '@/components/shared/LocaleSwitcher';
 import NotificationBell from '@/components/shared/NotificationBell';
 import { useTranslations } from '@/lib/i18n/useTranslations';
 import { House, Menu, X, LogOut, User } from 'lucide-react';
-import { WalletConnectButton } from '@/components/wallet';
-import { WalletStatusBadge } from '@/components/wallet';
+// Wallet affordances are deferred off the initial route: the Stellar/Freighter
+// chunks load only when the wallet UI actually renders. Modules are imported
+// directly (not via the wallet barrel) so the barrel stays out of the entry
+// graph, and a null fallback keeps the navbar layout stable while loading.
+const WalletConnectButton = dynamic(
+  () => import('@/components/wallet/WalletConnectButton').then((mod) => mod.WalletConnectButton),
+  { ssr: false, loading: () => null },
+);
+const WalletStatusBadge = dynamic(
+  () => import('@/components/wallet/WalletStatusBadge').then((mod) => mod.WalletStatusBadge),
+  { ssr: false, loading: () => null },
+);
 
 export function Navbar() {
   const { user, logout } = useAuth();

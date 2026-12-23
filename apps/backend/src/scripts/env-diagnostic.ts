@@ -7,70 +7,74 @@
  */
 
 import 'dotenv/config';
+import {
+  ENV_SCHEMA,
+  getEnvProfile,
+  isSecretField,
+  redactValue,
+  validateEnv,
+  type EnvIssue,
+} from '../config/env';
 
-const REQUIRED_VARS = [
-  'PORT',
-  'NODE_ENV',
-  'SUPABASE_URL',
-  'SUPABASE_SERVICE_ROLE_KEY',
-  'JWT_SECRET',
-  'CORS_ORIGIN',
-];
+const profile = getEnvProfile(process.env.NODE_ENV);
+const result = validateEnv(process.env, profile);
 
-const OPTIONAL_VARS = [
-  'REDIS_URL',
-  'STELLAR_NETWORK',
-  'STELLAR_RPC_URL',
-  'PROPERTY_LISTING_CONTRACT_ID',
-  'BOOKING_CONTRACT_ID',
-  'TRUSTLESS_WORK_API_URL',
-  'TRUSTLESS_WORK_API_KEY',
-  'GEOCODING_API_KEY',
-  'HCAPTCHA_SECRET_KEY',
-  'HCAPTCHA_ENABLED',
-  'METRICS_TOKEN',
-];
+const requiredKeys = ENV_SCHEMA.filter((field) => field.required(profile)).map((field) => field.key);
+const optionalKeys = ENV_SCHEMA.filter((field) => !field.required(profile)).map((field) => field.key);
+
+const issuesByKey = new Map<string, EnvIssue[]>();
+for (const issue of result.issues) {
+  const list = issuesByKey.get(issue.key) ?? [];
+  list.push(issue);
+  issuesByKey.set(issue.key, list);
+}
+
+function describeValue(key: string): string {
+  const value = process.env[key];
+  if (!value) return 'NOT SET';
+  if (isSecretField(key)) return redactValue(value);
+  return value.length > 30 ? `${value.substring(0, 30)}...` : value;
+}
 
 console.log('\n📋 Backend Environment Configuration Diagnostic\n');
+console.log(`Profile: ${profile}`);
 console.log('━'.repeat(60));
 console.log('\nRequired Configuration:');
 
-let hasErrors = false;
-
-for (const key of REQUIRED_VARS) {
-  const value = process.env[key];
-  if (!value) {
-    console.log(`  ❌ ${key}: MISSING`);
-    hasErrors = true;
+for (const key of requiredKeys) {
+  const issues = issuesByKey.get(key) ?? [];
+  if (issues.length > 0) {
+    for (const issue of issues) {
+      console.log(`  ❌ ${key}: ${issue.message}`);
+      if (issue.guidance) console.log(`     ↳ ${issue.guidance}`);
+    }
   } else {
-    // Mask sensitive values
-    const displayValue = key.includes('SECRET') || key.includes('KEY') || key.includes('PASSWORD')
-      ? '[REDACTED]'
-      : value.substring(0, 30) + (value.length > 30 ? '...' : '');
-    console.log(`  ✅ ${key}: ${displayValue}`);
+    console.log(`  ✅ ${key}: ${describeValue(key)}`);
   }
 }
 
 console.log('\nOptional Configuration:');
 
-for (const key of OPTIONAL_VARS) {
-  const value = process.env[key];
-  if (!value) {
+for (const key of optionalKeys) {
+  const issues = issuesByKey.get(key) ?? [];
+  if (issues.length > 0) {
+    for (const issue of issues) {
+      console.log(`  ❌ ${key}: ${issue.message}`);
+      if (issue.guidance) console.log(`     ↳ ${issue.guidance}`);
+    }
+  } else if (!process.env[key]) {
     console.log(`  ⚪ ${key}: NOT SET`);
   } else {
-    const displayValue = key.includes('SECRET') || key.includes('KEY') || key.includes('PASSWORD')
-      ? '[REDACTED]'
-      : value.substring(0, 30) + (value.length > 30 ? '...' : '');
-    console.log(`  ✅ ${key}: ${displayValue}`);
+    console.log(`  ✅ ${key}: ${describeValue(key)}`);
   }
 }
 
 console.log('\n━'.repeat(60));
 
-if (hasErrors) {
-  console.log('\n❌ Configuration incomplete. Fix missing required variables.\n');
+if (!result.valid) {
+  console.log(`\n❌ Configuration invalid for profile "${profile}". Fix the fields above.\n`);
   process.exit(1);
 } else {
-  console.log('\n✅ All required configuration present.\n');
+  console.log(`\n✅ All required configuration present and valid for profile "${profile}".\n`);
   process.exit(0);
 }

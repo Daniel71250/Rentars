@@ -15,19 +15,107 @@ interface BodyParserError extends SyntaxError {
   type?: string;
 }
 
-interface ErrorResponse {
+/**
+ * Versioned public error envelope. Every API error response must conform to
+ * this shape so clients can branch on stable `code` values instead of parsing
+ * human-readable messages.
+ */
+export const ERROR_SCHEMA_VERSION = '1';
+
+export interface ErrorEnvelope {
   error: {
+    schemaVersion: string;
     code: string;
     message: string;
-    details?: Record<string, unknown>;
     requestId?: string;
+    details?: Record<string, unknown>;
+    fields?: Record<string, string[]>;
+    retryable?: boolean;
   };
 }
 
-interface ValidationErrorResponse {
+/** Codes whose failures are safe for clients to retry. */
+const RETRYABLE_CODES = new Set<string>([
+  'RATE_LIMITED',
+  'REQUEST_TIMEOUT',
+  'SERVICE_UNAVAILABLE',
+  'UPSTREAM_ERROR',
+  'INTERNAL_SERVER_ERROR',
+]);
+
+/** Generic, client-safe messages for codes that may carry internal detail. */
+const SAFE_MESSAGES: Record<string, string> = {
+  INTERNAL_SERVER_ERROR: 'Internal server error',
+  SERVICE_UNAVAILABLE: 'Service temporarily unavailable. Please try again later.',
+  UPSTREAM_ERROR: 'Upstream service error. Please try again later.',
+  REQUEST_TIMEOUT: 'Request timed out. Please try again.',
+  RATE_LIMITED: 'Too many requests. Please try again later.',
+  DATABASE_ERROR: 'A data storage error occurred.',
+  PAYLOAD_TOO_LARGE: 'Request body exceeds the maximum allowed size.',
+  MALFORMED_JSON: 'Request body contains invalid JSON.',
+  FILE_UPLOAD_ERROR: 'File upload failed.',
+  INVALID_FILE_TYPE: 'Only JPEG, PNG, and WebP images are allowed.',
+};
+
+/**
+ * Patterns that indicate database/provider internals leaking into a message.
+ * Any message matching one of these is replaced with a safe generic message.
+ */
+const INTERNAL_DETAIL_PATTERNS: RegExp[] = [
+  /prisma/i,
+  /sqlstate/i,
+  /syntax error at or near/i,
+  /relation ".*" does not exist/i,
+  /duplicate key value/i,
+  /ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN/,
+  /postgres|mysql|mongodb|redis/i,
+  /stack\s*trace/i,
+  /\bat\s+\S+\s+\(.*:\d+:\d+\)/,
+];
+
+function containsInternalDetail(message: string): boolean {
+  return INTERNAL_DETAIL_PATTERNS.some((pattern) => pattern.test(message));
+}
+
+/**
+ * Build the canonical error envelope. Centralizes schema version, request ID
+ * correlation, retryability hints, and message sanitization.
+ */
+function buildErrorEnvelope(params: {
+  code: string;
   message: string;
-  fields: Record<string, string[]>;
   requestId?: string;
+  details?: Record<string, unknown>;
+  fields?: Record<string, string[]>;
+}): ErrorEnvelope {
+  const { code, requestId, details, fields } = params;
+
+  let message = params.message;
+  const safeOverride = SAFE_MESSAGES[code];
+  if (safeOverride) {
+    message = safeOverride;
+  } else if (!message || containsInternalDetail(message)) {
+    message = 'An error occurred while processing your request.';
+  }
+
+  const error: ErrorEnvelope['error'] = {
+    schemaVersion: ERROR_SCHEMA_VERSION,
+    code,
+    message,
+    requestId,
+  };
+
+  if (details && Object.keys(details).length > 0) {
+    error.details = details;
+  }
+  if (fields && Object.keys(fields).length > 0) {
+    error.fields = fields;
+  }
+  if (RETRYABLE_CODES.has(code)) {
+    error.retryable = true;
+  }
+
+  return { error };
 }
 
 const ERROR_STATUS_MAP: Record<string, number> = {
@@ -70,6 +158,9 @@ const ERROR_STATUS_MAP: Record<string, number> = {
   // Infrastructure / timeout
   REQUEST_TIMEOUT: 504,
   INTERNAL_SERVER_ERROR: 500,
+  SERVICE_UNAVAILABLE: 503,
+  UPSTREAM_ERROR: 502,
+  DATABASE_ERROR: 500,
 };
 
 // ── Internal helper ───────────────────────────────────────────────────────────
@@ -123,17 +214,31 @@ export function errorMiddleware(
   // ── Multer / Image Upload errors ─────────────────────────────────────────
   if (err.name === 'MulterError') {
     logAndCount(req, 400, 'FILE_UPLOAD_ERROR', err);
-    if ((err as { code?: string }).code === 'LIMIT_FILE_SIZE') {
-      res.status(400).json({ error: `File size exceeds maximum allowed size of ${env.MAX_IMAGE_SIZE_BYTES} bytes` });
-      return;
-    }
-    res.status(400).json({ error: err.message });
+    const multerCode = (err as { code?: string }).code;
+    const message =
+      multerCode === 'LIMIT_FILE_SIZE'
+        ? `File size exceeds maximum allowed size of ${env.MAX_IMAGE_SIZE_BYTES} bytes`
+        : 'File upload failed.';
+    res.status(400).json(
+      buildErrorEnvelope({
+        code: 'FILE_UPLOAD_ERROR',
+        message,
+        requestId,
+        details: multerCode ? { reason: multerCode } : undefined,
+      }),
+    );
     return;
   }
 
   if (err.message === 'Only JPEG, PNG, and WebP images are allowed') {
     logAndCount(req, 400, 'INVALID_FILE_TYPE', err);
-    res.status(400).json({ error: err.message });
+    res.status(400).json(
+      buildErrorEnvelope({
+        code: 'INVALID_FILE_TYPE',
+        message: 'Only JPEG, PNG, and WebP images are allowed',
+        requestId,
+      }),
+    );
     return;
   }
 
@@ -141,13 +246,13 @@ export function errorMiddleware(
   const bodyParserErr = err as BodyParserError;
   if (bodyParserErr.status === 413 || bodyParserErr.type === 'entity.too.large') {
     logAndCount(req, 413, 'PAYLOAD_TOO_LARGE', err);
-    res.status(413).json({
-      error: {
+    res.status(413).json(
+      buildErrorEnvelope({
         code: 'PAYLOAD_TOO_LARGE',
         message: 'Request body exceeds the maximum allowed size.',
         requestId,
-      },
-    } satisfies ErrorResponse);
+      }),
+    );
     return;
   }
 
@@ -157,25 +262,27 @@ export function errorMiddleware(
     (bodyParserErr.status === 400 || bodyParserErr.type === 'entity.parse.failed')
   ) {
     logAndCount(req, 400, 'MALFORMED_JSON', err);
-    res.status(400).json({
-      error: {
+    res.status(400).json(
+      buildErrorEnvelope({
         code: 'MALFORMED_JSON',
         message: 'Request body contains invalid JSON.',
         requestId,
-      },
-    } satisfies ErrorResponse);
+      }),
+    );
     return;
   }
 
   // ── Validation errors ─────────────────────────────────────────────────────
   if (err instanceof ValidationError) {
     logAndCount(req, 400, 'VALIDATION_ERROR', err);
-    const response: ValidationErrorResponse = {
-      message: err.message,
-      fields: err.fields,
-      requestId,
-    };
-    res.status(400).json(response);
+    res.status(400).json(
+      buildErrorEnvelope({
+        code: 'VALIDATION_ERROR',
+        message: err.message,
+        requestId,
+        fields: err.fields,
+      }),
+    );
     return;
   }
 
@@ -185,28 +292,25 @@ export function errorMiddleware(
     const statusCode = ERROR_STATUS_MAP[domainErr.code] ?? 400;
     logAndCount(req, statusCode, domainErr.code, err);
 
-    const response: ErrorResponse = {
-      error: {
+    res.status(statusCode).json(
+      buildErrorEnvelope({
         code: domainErr.code,
         message: domainErr.message,
         requestId,
-      },
-    };
-    if (domainErr.details) {
-      response.error.details = domainErr.details;
-    }
-    res.status(statusCode).json(response);
+        details: domainErr.details,
+      }),
+    );
     return;
   }
 
   // ── Untyped / unexpected errors ───────────────────────────────────────────
   logAndCount(req, 500, 'INTERNAL_SERVER_ERROR', err);
-  res.status(500).json({
-    error: {
+  res.status(500).json(
+    buildErrorEnvelope({
       code: 'INTERNAL_SERVER_ERROR',
-      // Never expose raw err.message for untyped errors in production
+      // Never expose raw err.message for untyped errors
       message: 'Internal server error',
       requestId,
-    },
-  } satisfies ErrorResponse);
+    }),
+  );
 }

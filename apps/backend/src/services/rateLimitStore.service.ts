@@ -15,6 +15,51 @@
 import { redisClient } from '@/config/redis.js';
 import { redisKeys } from '@/config/redisKeys.js';
 
+/**
+ * Health state for the limiter storage backend.
+ *
+ * This is deliberately separate from cache health: a degraded cache is a
+ * performance problem, while a degraded limiter store is a security problem.
+ */
+export type LimiterStoreState = 'healthy' | 'degraded' | 'unavailable';
+
+export interface LimiterStoreHealth {
+  /** 'healthy' when the limiter backend is usable, 'degraded' when it is not. */
+  state: LimiterStoreState;
+  /** True when Redis is configured for this store. */
+  redisConfigured: boolean;
+  /** True when the last Redis operation succeeded (or no Redis op attempted yet). */
+  redisReachable: boolean;
+  /** True when the store is currently failing closed for security limits. */
+  failClosed: boolean;
+  /** ISO timestamp of the last observed Redis failure, if any. */
+  lastFailureAt: string | null;
+  /** ISO timestamp of the last successful Redis operation, if any. */
+  lastSuccessAt: string | null;
+  /** Number of consecutive Redis failures. */
+  consecutiveFailures: number;
+  /** Human-readable reason for the current state. */
+  reason: string;
+}
+
+/**
+ * Bounded timeout for limiter Redis operations. A hung Redis must not stall
+ * request handling indefinitely; on timeout the limiter fails closed.
+ */
+const LIMITER_REDIS_TIMEOUT_MS = Number(process.env.RATE_LIMIT_REDIS_TIMEOUT_MS ?? 500) || 500;
+
+/** Reject a promise if it does not settle within `ms` milliseconds. */
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 export interface RejectionRecord {
   route: string;
   method: string;
@@ -92,8 +137,53 @@ const MAX_IN_MEMORY_PER_KEY = 10_000;
 // ─────────────────────────────────────────────────────────────────────────────
 
 class RateLimitStoreService {
+  private redisReachable = true;
+  private lastFailureAt: number | null = null;
+  private lastSuccessAt: number | null = null;
+  private consecutiveFailures = 0;
+
   private get useRedis(): boolean {
     return !!process.env.REDIS_URL;
+  }
+
+  /** Record a successful Redis interaction (used for automatic recovery). */
+  private markRedisSuccess(): void {
+    this.redisReachable = true;
+    this.consecutiveFailures = 0;
+    this.lastSuccessAt = Date.now();
+  }
+
+  /** Record a failed Redis interaction. Recovery happens on the next success. */
+  private markRedisFailure(): void {
+    this.redisReachable = false;
+    this.consecutiveFailures += 1;
+    this.lastFailureAt = Date.now();
+  }
+
+  /**
+   * Health of the limiter storage backend, reported independently from cache
+   * health so readiness probes can distinguish the two.
+   *
+   * When Redis is configured but unreachable, security-sensitive limits fail
+   * closed (requests are rejected) rather than silently bypassing abuse controls.
+   */
+  getHealth(): LimiterStoreHealth {
+    const redisConfigured = this.useRedis;
+    const degraded = redisConfigured && !this.redisReachable;
+    return {
+      state: degraded ? 'degraded' : 'healthy',
+      redisConfigured,
+      redisReachable: redisConfigured ? this.redisReachable : true,
+      failClosed: degraded,
+      lastFailureAt: this.lastFailureAt ? new Date(this.lastFailureAt).toISOString() : null,
+      lastSuccessAt: this.lastSuccessAt ? new Date(this.lastSuccessAt).toISOString() : null,
+      consecutiveFailures: this.consecutiveFailures,
+      reason: degraded
+        ? 'Redis unreachable — security limits are failing closed until Redis recovers'
+        : redisConfigured
+          ? 'Redis limiter store healthy'
+          : 'In-memory limiter store (Redis not configured)',
+    };
   }
 
   /**
@@ -103,13 +193,21 @@ class RateLimitStoreService {
   async record(entry: RejectionRecord): Promise<void> {
     try {
       if (this.useRedis) {
-        await this.recordRedis(entry);
+        await withTimeout(
+          this.recordRedis(entry),
+          LIMITER_REDIS_TIMEOUT_MS,
+          'RateLimitStore.record',
+        );
+        this.markRedisSuccess();
       } else {
         this.recordMemory(entry);
       }
     } catch (err) {
-      // Never crash the middleware — log and continue
-      console.error('[RateLimitStore] record error:', err);
+      // Recording rejections is observability, not a security control: degrade
+      // safely by falling back to the in-memory buffer instead of throwing.
+      this.markRedisFailure();
+      console.error('[RateLimitStore] record error (degraded to memory):', err);
+      this.recordMemory(entry);
     }
   }
 
@@ -120,17 +218,21 @@ class RateLimitStoreService {
   async getSummary(windowSeconds = 3600): Promise<SummaryWindow> {
     try {
       if (this.useRedis) {
-        return await this.getSummaryRedis(windowSeconds);
+        const summary = await withTimeout(
+          this.getSummaryRedis(windowSeconds),
+          LIMITER_REDIS_TIMEOUT_MS,
+          'RateLimitStore.getSummary',
+        );
+        this.markRedisSuccess();
+        return summary;
       }
       return this.getSummaryMemory(windowSeconds);
     } catch (err) {
-      console.error('[RateLimitStore] getSummary error:', err);
-      return {
-        windowSeconds,
-        since: new Date(Date.now() - windowSeconds * 1000).toISOString(),
-        byRoute: [],
-        total: 0,
-      };
+      // Summary reads are non-security: degrade to the in-memory view rather
+      // than failing the request.
+      this.markRedisFailure();
+      console.error('[RateLimitStore] getSummary error (degraded to memory):', err);
+      return this.getSummaryMemory(windowSeconds);
     }
   }
 
@@ -314,13 +416,19 @@ class RateLimitStoreService {
 
     try {
       if (this.useRedis) {
-        return await this.consumeDomainLimitRedis(
-          action,
-          dimension,
-          hashedIdentity,
-          safeLimit,
-          safeWindow,
+        const result = await withTimeout(
+          this.consumeDomainLimitRedis(
+            action,
+            dimension,
+            hashedIdentity,
+            safeLimit,
+            safeWindow,
+          ),
+          LIMITER_REDIS_TIMEOUT_MS,
+          'RateLimitStore.consumeDomainLimit',
         );
+        this.markRedisSuccess();
+        return result;
       }
       return this.consumeDomainLimitMemory(
         action,
@@ -330,14 +438,16 @@ class RateLimitStoreService {
         safeWindow,
       );
     } catch (err) {
-      // Fail open on store errors so ordinary traffic is not blocked by an
-      // infrastructure hiccup; the rejection is still observable via logs.
-      console.error('[RateLimitStore] consumeDomainLimit error:', err);
+      // Security-sensitive budget: FAIL CLOSED. Never silently bypass a limit
+      // because the shared store is unavailable. Recovery is automatic — the
+      // next successful Redis call clears the degraded state.
+      this.markRedisFailure();
+      console.error('[RateLimitStore] consumeDomainLimit error (failing closed):', err);
       return {
-        allowed: true,
-        remaining: safeLimit,
-        retryAfterSeconds: 0,
-        count: 0,
+        allowed: false,
+        remaining: 0,
+        retryAfterSeconds: Math.max(1, Math.ceil(safeWindow / 2)),
+        count: safeLimit,
         windowSeconds: safeWindow,
       };
     }
@@ -440,6 +550,14 @@ class RateLimitStoreService {
   _clearMemoryStore(): void {
     inMemoryStore.clear();
     inMemoryCounters.clear();
+  }
+
+  /** Exposed for testing — resets the Redis health tracking state. */
+  _resetHealth(): void {
+    this.redisReachable = true;
+    this.lastFailureAt = null;
+    this.lastSuccessAt = null;
+    this.consecutiveFailures = 0;
   }
 
   /** Exposed for testing — returns the shared Redis key for a domain counter. */

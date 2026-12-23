@@ -20,7 +20,7 @@ interface BookingFormProps {
   minStay?: number;
   /** Maximum number of nights allowed for a booking. */
   maxStay?: number;
-  onSubmit: (data: { checkIn: Date; checkOut: Date; guestCount: number; totalPrice: number }) => void;
+  onSubmit: (data: { checkIn: Date; checkOut: Date; guestCount: number; totalPrice: number }) => void | Promise<void>;
   isLoading?: boolean;
   /**
    * Externally-imposed block on submitting (e.g. house rules or terms not yet
@@ -144,15 +144,22 @@ export default function BookingForm({
    * cleared on this path.
    */
   const isSubmittingRef = useRef(false);
+  // React state mirror of the ref above. The <form> element exposes it as
+  // data-rentars-booking-in-progress so non-React code (e.g. the service
+  // worker update registrar) can tell when a booking is in flight and must
+  // not be interrupted by a page reload.
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmittingRef.current) return;
     isSubmittingRef.current = true;
+    setIsSubmitting(true);
     try {
       await performSubmit();
     } finally {
       isSubmittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
@@ -249,7 +256,9 @@ export default function BookingForm({
       return;
     }
 
-    onSubmit({
+    // Await the parent's handler too: the booking/payment step that follows is
+    // part of the same in-flight mutation window that must not be reloaded away.
+    await onSubmit({
       checkIn: new Date(checkIn),
       checkOut: new Date(checkOut),
       guestCount,
@@ -284,6 +293,7 @@ export default function BookingForm({
       className="bg-white dark:bg-gray-900 rounded-lg shadow-md p-6 space-y-4"
       noValidate
       aria-label={t('bookNow')}
+      data-rentars-booking-in-progress={isSubmitting ? 'true' : undefined}
     >
       {/* ── Error summary ──────────────────────────────────────────────── */}
       {(hasDateError || !!guestError) && (

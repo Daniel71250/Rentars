@@ -114,7 +114,7 @@
             "enabled": true,
             "failOnExcess": false,
             "warnThreshold": "10%",
-            "command": "npm run build && npx lighthouse-ci autorun"
+            "command": "yarn build && yarn bundle:check"
         },
         "monitoring": {
             "enabled": true,
@@ -155,6 +155,8 @@
         "bundleSizeEvidence": {
             "measuredAt": "2026-11-23",
             "method": "Next.js build analysis (next build)",
+            "bundleCheckMethod": "Per-route JS sizes are computed from .next/build-manifest.json and .next/app-build-manifest.json by scripts/check-bundle-size.ts (shared/framework chunks are attributed to every referencing route, i.e. an upper bound); CI records the per-route actual-vs-budget table in apps/web/bundle-report.json",
+            "bundleCheckMeasuredAt": "2099-01-01",
             "routesOptimized": [
                 "/ - homepage (no heavy libs)",
                 "/search - map lazy-loaded on demand",

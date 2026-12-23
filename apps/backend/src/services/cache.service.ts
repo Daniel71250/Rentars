@@ -14,12 +14,154 @@ function namespaced(key: string): string {
   return `${REDIS_KEY_PREFIX}:cache:${key}`;
 }
 
+/**
+ * Cache operations are classified as **fail-open**: when Redis is unavailable
+ * or a cached value is corrupted, callers receive stale or uncached data
+ * instead of an error. Security-sensitive consumers (rate limiting, auth
+ * tokens) must NOT use this module — they live in the fail-closed limiter
+ * store so an outage can never silently disable abuse controls.
+ */
+export const CACHE_FAILURE_POLICY = 'fail-open' as const;
+
+/** Maximum time to wait for a Redis connection attempt before degrading. */
+const CONNECT_TIMEOUT_MS = 1_000;
+
+/** Maximum time to wait for a single cache command before degrading. */
+const COMMAND_TIMEOUT_MS = 500;
+
+/**
+ * Structured cache health, tracked independently of API readiness. A degraded
+ * cache must not flip the API readiness probe to unhealthy, but operators need
+ * to see it.
+ */
+export interface CacheHealth {
+  status: 'healthy' | 'degraded';
+  policy: typeof CACHE_FAILURE_POLICY;
+  lastErrorAt: number | null;
+  lastErrorMessage: string | null;
+  consecutiveFailures: number;
+  lastSuccessAt: number | null;
+  corruptedValues: number;
+  stampedeCoalesced: number;
+}
+
+const health: CacheHealth = {
+  status: 'healthy',
+  policy: CACHE_FAILURE_POLICY,
+  lastErrorAt: null,
+  lastErrorMessage: null,
+  consecutiveFailures: 0,
+  lastSuccessAt: null,
+  corruptedValues: 0,
+  stampedeCoalesced: 0,
+};
+
+function recordSuccess(): void {
+  health.status = 'healthy';
+  health.consecutiveFailures = 0;
+  health.lastSuccessAt = Date.now();
+}
+
+function recordFailure(error: unknown): void {
+  health.status = 'degraded';
+  health.consecutiveFailures += 1;
+  health.lastErrorAt = Date.now();
+  health.lastErrorMessage = error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Snapshot of cache health for health endpoints. Deliberately separate from
+ * API readiness so cache degradation is visible without failing readiness.
+ */
+export function getCacheHealth(): CacheHealth {
+  return { ...health };
+}
+
+/** Reset health counters (used by tests). */
+export function resetCacheHealth(): void {
+  health.status = 'healthy';
+  health.lastErrorAt = null;
+  health.lastErrorMessage = null;
+  health.consecutiveFailures = 0;
+  health.lastSuccessAt = null;
+  health.corruptedValues = 0;
+  health.stampedeCoalesced = 0;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+      (timer as { unref: () => void }).unref();
+    }
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
 async function ensureConnected(): Promise<void> {
   try {
-    await connectRedis();
-  } catch {
-    // Redis unavailable — cache operations will be no-ops
+    await withTimeout(connectRedis(), CONNECT_TIMEOUT_MS, 'redis connect');
+  } catch (error) {
+    recordFailure(error);
+    throw error;
   }
+}
+
+async function runCommand<T>(label: string, op: () => Promise<T>): Promise<T> {
+  await ensureConnected();
+  try {
+    const result = await withTimeout(op(), COMMAND_TIMEOUT_MS, label);
+    recordSuccess();
+    return result;
+  } catch (error) {
+    recordFailure(error);
+    throw error;
+  }
+}
+
+/**
+ * In-flight cache fills keyed by cache key. Concurrent misses for the same key
+ * share a single loader invocation (single-flight / stampede protection).
+ */
+const inFlightFills = new Map<string, Promise<unknown>>();
+
+/**
+ * Read-through cache helper with stampede protection.
+ *
+ * On a miss (or Redis outage) the loader is invoked at most once per key across
+ * concurrent callers; the result is written back to the cache when possible.
+ * If the loader throws, the error propagates — fail-open applies to cache
+ * availability, not to fabricating data.
+ */
+export async function getOrSet<T>(
+  key: string,
+  ttlSeconds: number,
+  loader: () => Promise<T>,
+): Promise<T> {
+  const cached = await get<T>(key);
+  if (cached !== null) return cached;
+
+  const existing = inFlightFills.get(key);
+  if (existing) {
+    health.stampedeCoalesced += 1;
+    return existing as Promise<T>;
+  }
+
+  const fill = (async () => {
+    try {
+      const value = await loader();
+      await set(key, value, ttlSeconds);
+      return value;
+    } finally {
+      inFlightFills.delete(key);
+    }
+  })();
+
+  inFlightFills.set(key, fill);
+  return fill;
 }
 
 /**
@@ -42,8 +184,16 @@ export async function get<T>(key: string): Promise<T | null> {
       incCounter(cacheOperationsTotal, { result: 'miss', domain: 'cache' });
       return null;
     }
-    incCounter(cacheOperationsTotal, { result: 'hit', domain: 'cache' });
-    return JSON.parse(value) as T;
+    try {
+      const parsed = JSON.parse(value) as T;
+      incCounter(cacheOperationsTotal, { result: 'hit', domain: 'cache' });
+      return parsed;
+    } catch {
+      // Corrupted cache value: treat as a miss (fail-open) and count it.
+      health.corruptedValues += 1;
+      incCounter(cacheOperationsTotal, { result: 'corrupt', domain: 'cache' });
+      return null;
+    }
   } catch {
     incCounter(cacheOperationsTotal, { result: 'error', domain: 'cache' });
     return null;
@@ -68,12 +218,13 @@ export async function set(key: string, value: unknown, ttlSeconds: number): Prom
     );
   }
   try {
-    await ensureConnected();
     const payload = JSON.stringify(value);
     assertValueSize(payload);
-    await redisClient.set(namespaced(key), payload, { EX: boundedTtl(ttlSeconds) });
+    await runCommand('cache set', () =>
+      redisClient.set(namespaced(key), payload, { EX: boundedTtl(ttlSeconds) }),
+    );
   } catch {
-    // Cache miss is non-fatal
+    // Fail-open: cache writes are best-effort and never fabricate success.
   }
 }
 
@@ -116,7 +267,15 @@ export async function getWithMetadata<T>(
       return null;
     }
 
-    const parsed = JSON.parse(raw) as unknown;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      // Corrupted cache value: report as missing rather than throwing.
+      health.corruptedValues += 1;
+      incCounter(cacheOperationsTotal, { result: 'corrupt', domain: 'cache' });
+      return null;
+    }
     // Entries written via setWithTimestamp carry an envelope; legacy plain
     // values have no timestamp and are reported with an unknown age.
     let value: T;
@@ -166,12 +325,13 @@ export async function setWithTimestamp(
     );
   }
   try {
-    await ensureConnected();
     const payload = JSON.stringify({ __cachedAt: Date.now(), value });
     assertValueSize(payload);
-    await redisClient.set(namespaced(key), payload, { EX: boundedTtl(ttlSeconds) });
+    await runCommand('cache setWithTimestamp', () =>
+      redisClient.set(namespaced(key), payload, { EX: boundedTtl(ttlSeconds) }),
+    );
   } catch {
-    // Cache miss is non-fatal
+    // Fail-open: cache writes are best-effort and never fabricate success.
   }
 }
 
@@ -182,10 +342,9 @@ export async function setWithTimestamp(
  */
 export async function del(key: string): Promise<void> {
   try {
-    await ensureConnected();
-    await redisClient.del(namespaced(key));
+    await runCommand('cache del', () => redisClient.del(namespaced(key)));
   } catch {
-    // Ignore
+    // Fail-open: invalidation is best-effort.
   }
 }
 
@@ -199,15 +358,16 @@ export async function del(key: string): Promise<void> {
  */
 export async function invalidatePattern(pattern: string): Promise<void> {
   try {
-    await ensureConnected();
-    const rawKeys = await redisClient.keys(namespaced(pattern));
+    const rawKeys = await runCommand('cache keys', () =>
+      redisClient.keys(namespaced(pattern)),
+    );
     // Normalise to an empty array in case the client returns null/undefined
     // on a temporary response anomaly, preventing a runtime exception.
     const keys: string[] = Array.isArray(rawKeys) ? rawKeys : [];
     if (keys.length > 0) {
-      await redisClient.del(keys);
+      await runCommand('cache del pattern', () => redisClient.del(keys));
     }
   } catch {
-    // Ignore
+    // Fail-open: invalidation is best-effort.
   }
 }

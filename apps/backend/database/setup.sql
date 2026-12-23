@@ -116,10 +116,8 @@
 \i migrations/00072_property_slug_immutability.sql
 \i migrations/00073_reserving_status_exclusion.sql
 \i migrations/00074_booking_pricing_snapshot.sql
-\i migrations/007_create_reconciliation_cases.sql
 \i migrations/00075_atomic_booking_status_transitions.sql
 \i migrations/00075_booking_modification_atomic.sql
 \i migrations/00075_schema_version_tracking.sql
+\i migrations/007_create_reconciliation_cases.sql
 \i migrations/00100_create_exec_explain_rpc.sql
-\i migrations/00101_reports_drop_permanent_pair_unique.sql
-\i migrations/00102_create_property_rating_summaries.sql
