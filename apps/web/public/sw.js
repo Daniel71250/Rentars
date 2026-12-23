@@ -264,7 +264,8 @@ self.addEventListener('pushsubscriptionchange', (event) => {
 
         const subscriptionJson = newSubscription.toJSON();
 
-        // Notify any open clients so they can update the backend.
+        // Notify open clients so they can update the authenticated backend
+        // registration. The service worker does not have the page's bearer token.
         const clientList = await self.clients.matchAll({
           type: 'window',
           includeUncontrolled: true,
@@ -273,20 +274,8 @@ self.addEventListener('pushsubscriptionchange', (event) => {
           client.postMessage({
             type: 'PUSH_SUBSCRIPTION_CHANGED',
             subscription: subscriptionJson,
+            oldEndpoint: oldSubscription && oldSubscription.endpoint,
           });
-        }
-
-        // Best-effort direct sync with the backend. The page will also sync,
-        // so failures here are non-fatal.
-        try {
-          await fetch('/api/push/subscriptions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
-            body: JSON.stringify({ subscription: subscriptionJson }),
-          });
-        } catch {
-          // Ignore network failures; page-level sync will retry.
         }
       } catch {
         // Re-subscription failed (e.g. permission revoked). Nothing to do.

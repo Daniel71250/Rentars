@@ -31,12 +31,19 @@ import {
   verifyPreferenceToken,
   buildPreferenceUrl,
   buildPreferenceUrlForUser,
+  getMinimumTokenVersion,
+  resetPreferenceTokenRevocations,
+  revokePreferenceTokens,
 } from '../../src/services/preferenceToken.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('preferenceToken', () => {
   const TEST_USER_ID = 'user-abc-123';
+
+  afterEach(() => {
+    resetPreferenceTokenRevocations();
+  });
 
   // ── generatePreferenceToken ─────────────────────────────────────────────
 
@@ -62,6 +69,12 @@ describe('preferenceToken', () => {
       const token = generatePreferenceToken(TEST_USER_ID);
       const decoded = jwt.decode(token) as Record<string, unknown>;
       expect(decoded.pur).toBe('pref');
+    });
+
+    it('restricts the audience to the configured frontend origin', () => {
+      const token = generatePreferenceToken(TEST_USER_ID);
+      const decoded = jwt.decode(token) as Record<string, unknown>;
+      expect(decoded.aud).toBe('https://rentars.app');
     });
 
     it('includes an expiry claim', () => {
@@ -118,9 +131,14 @@ describe('preferenceToken', () => {
 
     it('returns null for an expired token', () => {
       const expired = jwt.sign(
-        { sub: TEST_USER_ID, pur: 'pref' },
+        {
+          sub: TEST_USER_ID,
+          pur: 'pref',
+          scp: 'preferences',
+          ver: 0,
+        },
         process.env.JWT_SECRET as string,
-        { expiresIn: -1 }, // immediately expired
+        { expiresIn: -1, audience: 'https://rentars.app' },
       );
       expect(verifyPreferenceToken(expired)).toBeNull();
     });
@@ -132,6 +150,53 @@ describe('preferenceToken', () => {
         { expiresIn: '30d' },
       );
       expect(verifyPreferenceToken(wrongPurpose)).toBeNull();
+    });
+
+    it('returns null when the audience is not the frontend origin', () => {
+      const wrongAudience = jwt.sign(
+        {
+          sub: TEST_USER_ID,
+          pur: 'pref',
+          scp: 'preferences',
+          ver: 0,
+        },
+        process.env.JWT_SECRET as string,
+        { expiresIn: '30d', audience: 'https://other.example' },
+      );
+      expect(verifyPreferenceToken(wrongAudience)).toBeNull();
+    });
+
+    it('rejects preference tokens with claims outside the preference scope', () => {
+      const expandedScope = jwt.sign(
+        {
+          sub: TEST_USER_ID,
+          pur: 'pref',
+          scp: 'preferences',
+          ver: 0,
+          profile: true,
+        },
+        process.env.JWT_SECRET as string,
+        { expiresIn: '30d', audience: 'https://rentars.app' },
+      );
+      expect(verifyPreferenceToken(expandedScope)).toBeNull();
+    });
+
+    it('allows ordinary token reuse but rejects tokens after revocation', () => {
+      const token = generatePreferenceToken(TEST_USER_ID);
+      expect(verifyPreferenceToken(token)).toBe(TEST_USER_ID);
+      expect(verifyPreferenceToken(token)).toBe(TEST_USER_ID);
+
+      const revokedVersion = revokePreferenceTokens(TEST_USER_ID);
+      expect(getMinimumTokenVersion(TEST_USER_ID)).toBe(revokedVersion);
+      expect(verifyPreferenceToken(token)).toBeNull();
+      expect(verifyPreferenceToken(generatePreferenceToken(TEST_USER_ID))).toBe(TEST_USER_ID);
+    });
+
+    it('does not allow a requested token version to roll revocation back', () => {
+      const firstVersion = revokePreferenceTokens(TEST_USER_ID, 4);
+      const secondVersion = revokePreferenceTokens(TEST_USER_ID, 1);
+      expect(secondVersion).toBe(firstVersion + 1);
+      expect(getMinimumTokenVersion(TEST_USER_ID)).toBe(secondVersion);
     });
 
     it('returns null when pur claim is missing entirely', () => {

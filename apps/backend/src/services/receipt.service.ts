@@ -7,8 +7,11 @@
  */
 
 import { supabase } from '@/config/supabase.js';
+import { env } from '@/config/env.js';
 import { PdfBuilder } from '@/utils/pdf.js';
 import type { ServiceResponse } from './index.js';
+import { getPaymentByBookingId, getVerifiedLedgerTotals } from './payment.service.js';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -24,6 +27,27 @@ export const RECEIPT_URL_TTL_SECONDS = 300;
 
 /** Storage bucket holding immutable receipt snapshots. */
 export const RECEIPT_BUCKET = 'receipts';
+
+export interface PaymentReceiptSnapshot {
+  id: string;
+  booking_id: string;
+  payment_id: string;
+  payment_completion_ref: string;
+  receipt_number: string;
+  currency: 'USDC';
+  total_stroops: bigint;
+  refunded_stroops: bigint;
+  payment_status: string;
+  issued_at: string;
+  payload: ReceiptData;
+}
+
+export interface ReceiptDownloadToken {
+  receiptId: string;
+  requesterId: string;
+  expiresAt: number;
+  token: string;
+}
 
 /** Fields that must be present (non-empty) before a receipt can be generated. */
 export const REQUIRED_RECEIPT_FIELDS = [
@@ -453,10 +477,10 @@ export async function isAuthorizedParticipant(
   if (b.property_id) {
     const { data: prop } = await supabase
       .from('properties')
-      .select('host_id')
+      .select('owner_id')
       .eq('id', b.property_id)
       .maybeSingle();
-    const hostId = (prop as { host_id?: string } | null)?.host_id;
+    const hostId = (prop as { owner_id?: string } | null)?.owner_id;
     if (hostId && hostId === userId) return true;
   }
   return false;
@@ -494,6 +518,297 @@ export async function getReceiptDownloadUrl(
   }
 
   return { success: true, data: { url: signed.signedUrl, expiresIn: RECEIPT_URL_TTL_SECONDS } };
+}
+
+// ─── Verified payment receipt API (#1147) ────────────────────────────────────
+
+export interface ReceiptEligibilityResult extends ReceiptEligibility {
+  paymentStatus?: string;
+}
+
+export async function getReceiptEligibility(
+  bookingId: string,
+): Promise<ReceiptEligibilityResult> {
+  if (!bookingId) return { eligible: false, reason: 'Booking ID is required' };
+
+  const { data: booking } = await supabase
+    .from('bookings')
+    .select('status')
+    .eq('id', bookingId)
+    .maybeSingle();
+  if (!booking) return { eligible: false, reason: 'Booking not found' };
+
+  const payment = await getPaymentByBookingId(bookingId);
+  if (!payment) return { eligible: false, reason: 'Payment not found' };
+
+  const totals = await getVerifiedLedgerTotals(payment.id);
+  if (!totals.success || !totals.data) {
+    return { eligible: false, paymentStatus: payment.status, reason: totals.error ?? 'Verified ledger totals unavailable' };
+  }
+  if (!totals.data.settled) {
+    return { eligible: false, paymentStatus: payment.status, reason: 'Payment has not reached a verified settlement state' };
+  }
+  if (totals.data.capturedStroops <= 0n) {
+    return { eligible: false, paymentStatus: payment.status, reason: 'Verified payment amount is zero' };
+  }
+
+  const status = String((booking as { status?: string }).status ?? '').toLowerCase();
+  if (!['confirmed', 'completed'].includes(status)) {
+    return { eligible: false, paymentStatus: payment.status, reason: 'Booking is not receipt-eligible' };
+  }
+
+  return { eligible: true, paymentStatus: payment.status };
+}
+
+function receiptSigningSecret(): string {
+  return process.env.RECEIPT_DOWNLOAD_SIGNING_SECRET?.trim()
+    || env.JWT_SECRET;
+}
+
+function receiptTokenPayload(receiptId: string, requesterId: string, expiresAt: number): string {
+  return `${receiptId}.${requesterId}.${expiresAt}`;
+}
+
+function signReceiptPayload(payload: string): string {
+  return createHmac('sha256', receiptSigningSecret()).update(payload).digest('base64url');
+}
+
+function receiptNumber(paymentId: string, paymentCompletionRef: string): string {
+  const hash = createHmac('sha256', 'rentars-receipt-number')
+    .update(`${paymentId}:${paymentCompletionRef}`)
+    .digest('hex')
+    .slice(0, 12)
+    .toUpperCase();
+  return `RNT-${hash}`;
+}
+
+export async function getReceiptSnapshot(
+  bookingId: string,
+): Promise<PaymentReceiptSnapshot | null> {
+  const eligibility = await getReceiptEligibility(bookingId);
+  if (!eligibility.eligible) return null;
+
+  const payment = await getPaymentByBookingId(bookingId);
+  if (!payment) return null;
+  const totals = await getVerifiedLedgerTotals(payment.id);
+  if (!totals.success || !totals.data) return null;
+  const ledger = totals.data;
+  const completionRef = ledger.completedAt ?? `${payment.id}:${payment.updated_at}`;
+
+  const { data: existing } = await supabase
+    .from('payment_receipts')
+    .select('*')
+    .eq('booking_id', bookingId)
+    .eq('payment_completion_ref', completionRef)
+    .maybeSingle();
+
+  if (existing) {
+    const row = existing as Record<string, unknown>;
+    return {
+      id: String(row.id),
+      booking_id: String(row.booking_id),
+      payment_id: String(row.payment_id),
+      payment_completion_ref: String(row.payment_completion_ref),
+      receipt_number: String(row.receipt_number),
+      currency: 'USDC',
+      total_stroops: BigInt(String(row.total_stroops ?? ledger.capturedStroops)),
+      refunded_stroops: BigInt(String(row.refunded_stroops ?? ledger.refundedStroops)),
+      payment_status: String(row.payment_status ?? ledger.terminalStatus ?? payment.status),
+      issued_at: String(row.issued_at),
+      payload: (row.payload ?? {}) as ReceiptData,
+    };
+  }
+
+  const { data: booking } = await supabase
+    .from('bookings')
+    .select(`id, tenant_id, check_in, check_out, guest_count, total_price, status, escrow_id, on_chain_id, created_at,
+      properties ( title, address, city, country, price_per_night )`)
+    .eq('id', bookingId)
+    .maybeSingle();
+  if (!booking) return null;
+  const b = booking as {
+    id: string; tenant_id: string; check_in: string; check_out: string; guest_count: number;
+    total_price: number; status: string; escrow_id?: string; on_chain_id?: number; created_at: string;
+    properties: { title?: string; address?: string; city?: string; country?: string; price_per_night?: number } | null;
+  };
+  const nights = calcNights(b.check_in, b.check_out);
+  const grossUsdc = Number(ledger.capturedStroops) / 10_000_000;
+  const refundedUsdc = Number(ledger.refundedStroops) / 10_000_000;
+  const fee = Math.round(grossUsdc * PLATFORM_FEE_RATE / (1 + PLATFORM_FEE_RATE) * 100) / 100;
+  const payload: ReceiptData = {
+    bookingId: b.id,
+    propertyTitle: b.properties?.title ?? 'Rental Property',
+    propertyAddress: [b.properties?.address, b.properties?.city, b.properties?.country].filter(Boolean).join(', '),
+    checkIn: b.check_in,
+    checkOut: b.check_out,
+    nights,
+    pricePerNight: b.properties?.price_per_night ?? 0,
+    subtotal: Math.round((grossUsdc - fee) * 100) / 100,
+    platformFee: fee,
+    total: grossUsdc,
+    guestCount: b.guest_count,
+    status: b.status,
+    escrowId: b.escrow_id,
+    onChainId: b.on_chain_id,
+    txHash: ledger.txHash ?? undefined,
+    refundedAmount: refundedUsdc,
+    paymentCompletedAt: ledger.completedAt ?? undefined,
+    createdAt: b.created_at,
+  };
+  payload.refundedAmount = refundedUsdc;
+
+  const row = {
+    booking_id: bookingId,
+    payment_id: payment.id,
+    payment_completion_ref: completionRef,
+    receipt_number: receiptNumber(payment.id, completionRef),
+    currency: 'USDC',
+    total_stroops: ledger.capturedStroops.toString(),
+    refunded_stroops: ledger.refundedStroops.toString(),
+    payment_status: ledger.terminalStatus ?? payment.status,
+    issued_at: new Date().toISOString(),
+    payload,
+  };
+
+  const { data: inserted, error } = await supabase
+    .from('payment_receipts')
+    .insert(row)
+    .select('*')
+    .single();
+  if (error || !inserted) return null;
+
+  const created = inserted as Record<string, unknown>;
+  return {
+    id: String(created.id),
+    booking_id: String(created.booking_id),
+    payment_id: String(created.payment_id),
+    payment_completion_ref: String(created.payment_completion_ref),
+    receipt_number: String(created.receipt_number),
+    currency: 'USDC',
+    total_stroops: BigInt(String(created.total_stroops)),
+    refunded_stroops: BigInt(String(created.refunded_stroops)),
+    payment_status: String(created.payment_status),
+    issued_at: String(created.issued_at),
+    payload: (created.payload ?? payload) as ReceiptData,
+  };
+}
+
+export async function createReceiptDownloadUrl(input: {
+  bookingId: string;
+  receiptId: string;
+  requesterId: string;
+  role: string;
+}): Promise<{ url: string; expiresInSeconds: number }> {
+  if (!await isAuthorizedParticipant(input.bookingId, input.requesterId)) {
+    const error = new Error('Access denied') as Error & { code?: string };
+    error.code = 'FORBIDDEN';
+    throw error;
+  }
+
+  const snapshot = await getReceiptSnapshot(input.bookingId);
+  if (!snapshot || snapshot.id !== input.receiptId) {
+    const error = new Error('Receipt not found') as Error & { code?: string };
+    error.code = 'RECEIPT_NOT_FOUND';
+    throw error;
+  }
+
+  const ttl = Number(env.RECEIPT_SIGNED_URL_TTL_SECONDS);
+  const expiresAt = Math.floor(Date.now() / 1000) + ttl;
+  const payload = receiptTokenPayload(snapshot.id, input.requesterId, expiresAt);
+  const token = signReceiptPayload(payload);
+  const base = (env.API_URL ?? env.FRONTEND_URL ?? 'http://localhost:3000').replace(/\/$/, '');
+  return {
+    url: `${base}/api/v1/payments/receipts/${encodeURIComponent(snapshot.id)}/download?token=${encodeURIComponent(`${payload}.${token}`)}`,
+    expiresInSeconds: ttl,
+  };
+}
+
+export async function verifyReceiptDownloadToken(input: {
+  receiptId: string;
+  token: string;
+  requesterId: string;
+}): Promise<{ receiptId: string }> {
+  const segments = input.token.split('.');
+  if (segments.length !== 4) {
+    const error = new Error('Invalid receipt download token') as Error & { code?: string };
+    error.code = 'RECEIPT_TOKEN_INVALID';
+    throw error;
+  }
+  const [receiptId, requesterId, expiresText, signature] = segments;
+  if (receiptId !== input.receiptId || requesterId !== input.requesterId) {
+    const error = new Error('Forbidden') as Error & { code?: string };
+    error.code = 'FORBIDDEN';
+    throw error;
+  }
+  const expiresAt = Number(expiresText);
+  if (!Number.isSafeInteger(expiresAt) || expiresAt <= Math.floor(Date.now() / 1000)) {
+    const error = new Error('Receipt download token expired') as Error & { code?: string };
+    error.code = 'RECEIPT_TOKEN_EXPIRED';
+    throw error;
+  }
+  const payload = receiptTokenPayload(receiptId, requesterId, expiresAt);
+  const expected = Buffer.from(signReceiptPayload(payload));
+  const actual = Buffer.from(signature);
+  if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+    const error = new Error('Invalid receipt download token') as Error & { code?: string };
+    error.code = 'RECEIPT_TOKEN_INVALID';
+    throw error;
+  }
+
+  const snapshot = await getPaymentReceiptById(receiptId);
+  if (!snapshot) {
+    const error = new Error('Receipt not found') as Error & { code?: string };
+    error.code = 'RECEIPT_NOT_FOUND';
+    throw error;
+  }
+  if (!await isAuthorizedParticipant(snapshot.booking_id, requesterId)) {
+    const error = new Error('Forbidden') as Error & { code?: string };
+    error.code = 'FORBIDDEN';
+    throw error;
+  }
+  return { receiptId };
+}
+
+async function getPaymentReceiptById(receiptId: string): Promise<PaymentReceiptSnapshot | null> {
+  const { data, error } = await supabase
+    .from('payment_receipts')
+    .select('*')
+    .eq('id', receiptId)
+    .maybeSingle();
+  if (error || !data) return null;
+  const row = data as Record<string, unknown>;
+  return {
+    id: String(row.id),
+    booking_id: String(row.booking_id),
+    payment_id: String(row.payment_id),
+    payment_completion_ref: String(row.payment_completion_ref),
+    receipt_number: String(row.receipt_number),
+    currency: 'USDC',
+    total_stroops: BigInt(String(row.total_stroops)),
+    refunded_stroops: BigInt(String(row.refunded_stroops)),
+    payment_status: String(row.payment_status),
+    issued_at: String(row.issued_at),
+    payload: (row.payload ?? {}) as ReceiptData,
+  };
+}
+
+export async function renderReceiptPdf(receiptId: string): Promise<{ pdf: Buffer; filename: string }> {
+  const snapshot = await getPaymentReceiptById(receiptId);
+  if (!snapshot) {
+    const error = new Error('Receipt not found') as Error & { code?: string };
+    error.code = 'RECEIPT_NOT_FOUND';
+    throw error;
+  }
+  const payload = snapshot.payload;
+  if (!payload || !payload.bookingId) {
+    const error = new Error('Receipt payload not found') as Error & { code?: string };
+    error.code = 'RECEIPT_NOT_FOUND';
+    throw error;
+  }
+  return {
+    pdf: generateReceiptPdf(payload),
+    filename: `receipt-${snapshot.receipt_number}.pdf`,
+  };
 }
 
 // ─── PDF generation ───────────────────────────────────────────────────────────

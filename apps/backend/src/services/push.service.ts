@@ -100,6 +100,7 @@ export async function savePushSubscription(
         endpoint,
         p256dh: subscription.keys.p256dh,
         auth: subscription.keys.auth,
+        last_seen_at: new Date().toISOString(),
       },
       { onConflict: 'endpoint' }
     )
@@ -127,6 +128,7 @@ export async function refreshPushSubscription(
     .update({
       p256dh: subscription.keys.p256dh,
       auth: subscription.keys.auth,
+      last_seen_at: new Date().toISOString(),
     })
     .eq('user_id', userId)
     .eq('endpoint', endpoint)

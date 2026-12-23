@@ -652,7 +652,7 @@ export async function registerPushSubscription(req: AuthRequest, res: Response):
     res.status(400).json({ error: result.error });
     return;
   }
-  res.status(201).json(result.data);
+  res.status(201).json({ message: 'Push subscription registered successfully' });
 }
 
 export async function unregisterPushSubscription(req: AuthRequest, res: Response): Promise<void> {

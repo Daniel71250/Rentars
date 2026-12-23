@@ -1,16 +1,22 @@
 /**
  * Booking reminder service.
  *
- * Finds bookings whose check-in, check-out, payment deadline, or unresolved
- * dispute falls within a configurable lead-time window and sends a
- * `booking_reminder` notification to the relevant parties (tenant + host),
- * respecting per-user channel preferences and quiet-hour windows.
+ * Sends check-in/check-out reminders to both participants of Confirmed
+ * bookings at 09:00 on the event date; payment-deadline reminders to Pending
+ * tenants at deadline minus the configured lead time; and unresolved-dispute
+ * reminders to both participants after the configured open duration.
+ * Delivery respects per-user channel preferences and quiet-hour windows.
  *
- * Idempotent: a `booking_reminders` row is inserted (or detected via the
- * unique constraint) before sending so the job can run repeatedly without
- * ever delivering a duplicate.
+ * Idempotent: notifications and their email attempts use a stable event id,
+ * while `booking_reminders` persists the successful schedule version and UTC
+ * instant. Retries reuse the same event id instead of creating duplicates.
  *
  * Timezone handling:
+ *   - Check-in and check-out reminders are sent at 09:00 on the event date
+ *     in the property's IANA timezone; participant preference timezone is
+ *     the fallback when the property has no valid timezone.
+ *   - Payment and dispute reminders use UTC instants derived from their
+ *     creation/status timestamps.
  *   - The reminder's local anchor time (e.g. 09:00 on the check-in date) is
  *     resolved in a documented source timezone, in priority order:
  *       1. the property's `timezone` (when present and valid),
@@ -30,8 +36,8 @@
  * sent so the next scheduler run will retry delivery.
  *
  * Configuration (env):
- *   REMINDER_CHECKIN_HOURS         — hours before check-in  (default: 24)
- *   REMINDER_CHECKOUT_HOURS        — hours before check-out (default: 12)
+ *   REMINDER_CHECKIN_HOURS         — check-in date look-ahead window (default: 24)
+ *   REMINDER_CHECKOUT_HOURS        — check-out date look-ahead window (default: 12)
  *   REMINDER_PAYMENT_HOURS         — hours before payment deadline (default: 48)
  *   REMINDER_DISPUTE_HOURS         — hours after dispute raised (default: 72)
  *   REMINDER_LOCAL_ANCHOR_HOUR     — local hour (0-23) reminders are anchored to (default: 9)
@@ -61,7 +67,7 @@ export interface ReminderResult {
 }
 
 /** Booking statuses for which no reminder may ever be delivered. */
-const SUPPRESSED_STATUSES = new Set(['Cancelled', 'Superseded']);
+const SUPPRESSED_STATUSES = new Set(['Cancelled', 'Completed', 'Superseded']);
 
 /** Default local hour (in the source timezone) reminders are anchored to. */
 const DEFAULT_ANCHOR_HOUR = 9;
@@ -173,24 +179,70 @@ export function localDateTimeToUtc(
   return new Date(utcMs);
 }
 
+function dateInTimezone(date: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const get = (type: string) => parts.find((part) => part.type === type)?.value ?? '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+/**
+ * Check whether the documented local anchor has passed and its event date has
+ * not yet passed in the source timezone.
+ */
+export function isLocalAnchorDue(
+  dateStr: string,
+  timeZone: string,
+  now: Date = Clock.date(),
+  anchorHour: number = getAnchorHour(),
+): boolean {
+  const zone = isValidTimezone(timeZone) ? timeZone : 'UTC';
+  return dateStr >= dateInTimezone(now, zone) &&
+    localDateTimeToUtc(dateStr, anchorHour, 0, zone).getTime() <= now.getTime();
+}
+
+function shiftUtcDate(date: Date, days: number): string {
+  const shifted = new Date(Date.UTC(
+    date.getUTCFullYear(),
+    date.getUTCMonth(),
+    date.getUTCDate() + days,
+  ));
+  return shifted.toISOString().slice(0, 10);
+}
+
 /**
  * Derive a deterministic schedule version for a booking reminder.
  *
- * The version changes whenever the booking's relevant dates or status change,
- * so a modification yields a new delivery key and only the affected reminder
- * schedule is recalculated. Superseded versions are never delivered.
+ * Only the date/timestamp relevant to this reminder type participates, so
+ * changing check-in does not invalidate a check-out reminder (and vice versa).
  */
-export function computeScheduleVersion(booking: {
-  check_in?: string | null;
-  check_out?: string | null;
-  status?: string | null;
-  updated_at?: string | null;
-}): string {
+export function computeScheduleVersion(
+  booking: {
+    check_in?: string | null;
+    check_out?: string | null;
+    created_at?: string | null;
+    updated_at?: string | null;
+  },
+  reminderType: ReminderType,
+  sourceTimezone = 'UTC',
+  anchorHour = getAnchorHour(),
+): number {
+  const scheduledFor = reminderType.startsWith('checkin')
+    ? booking.check_in
+    : reminderType.startsWith('checkout')
+      ? booking.check_out
+      : reminderType.startsWith('payment')
+        ? booking.created_at
+        : booking.updated_at;
   const basis = [
-    booking.check_in ?? '',
-    booking.check_out ?? '',
-    booking.status ?? '',
-    booking.updated_at ?? '',
+    reminderType,
+    scheduledFor ?? '',
+    sourceTimezone,
+    anchorHour,
   ].join('|');
   // FNV-1a 32-bit hash — stable, dependency-free.
   let hash = 0x811c9dc5;
@@ -198,14 +250,14 @@ export function computeScheduleVersion(booking: {
     hash ^= basis.charCodeAt(i);
     hash = Math.imul(hash, 0x01000193);
   }
-  return (hash >>> 0).toString(16).padStart(8, '0');
+  return (hash & 0x7fffffff) || 1;
 }
 
 /** Build the idempotent delivery key: booking + type + schedule version. */
 export function buildDeliveryKey(
   bookingId: string,
   reminderType: ReminderType,
-  scheduleVersion: string,
+  scheduleVersion: number,
 ): string {
   return `${bookingId}:${reminderType}:${scheduleVersion}`;
 }
@@ -273,27 +325,28 @@ export function isInQuietHours(
  * Mark a reminder as sent. Returns false if already sent (unique violation),
  * true on success, throws on unexpected errors.
  *
- * Uses atomic INSERT … ON CONFLICT … DO NOTHING to prevent race conditions
- * when multiple scheduler invocations run concurrently.
+ * The unique booking/type/version constraint makes this write idempotent.
  */
 export async function markReminderSent(
   bookingId: string,
   reminderType: ReminderType,
-  scheduleVersion: string = 'v1',
+  scheduleVersion: number,
   scheduledForUtc?: Date,
   sourceTimezone?: string,
 ): Promise<boolean> {
   const deliveryKey = buildDeliveryKey(bookingId, reminderType, scheduleVersion);
   const { error } = await supabase
     .from('booking_reminders')
-    .insert({
+    .upsert({
       booking_id:       bookingId,
       reminder_type:    reminderType,
       schedule_version: scheduleVersion,
-      delivery_key:     deliveryKey,
-      scheduled_for:    scheduledForUtc?.toISOString() ?? null,
+      idempotency_key:  deliveryKey,
+      scheduled_utc:    scheduledForUtc?.toISOString() ?? null,
       source_timezone:  sourceTimezone ?? 'UTC',
-    });
+      status:           'sent',
+      sent_at:          new Date().toISOString(),
+    }, { onConflict: 'booking_id,reminder_type,schedule_version' });
 
   if (!error) return true;
   if (error.code === '23505') return false; // unique_violation — already sent
@@ -306,16 +359,18 @@ export async function markReminderSent(
 export async function isReminderSent(
   bookingId: string,
   reminderType: ReminderType,
-  scheduleVersion: string = 'v1',
+  scheduleVersion: number,
 ): Promise<boolean> {
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from('booking_reminders')
     .select('id')
     .eq('booking_id', bookingId)
     .eq('reminder_type', reminderType)
     .eq('schedule_version', scheduleVersion)
+    .eq('status', 'sent')
     .maybeSingle();
 
+  if (error) throw new Error(error.message);
   return !!data;
 }
 
@@ -345,6 +400,7 @@ async function sendReminderIfAllowed(
   userId:    string,
   bookingId: string,
   data:      Record<string, unknown>,
+  deliveryKey: string,
 ): Promise<boolean> {
   const prefs = await getPreferences(userId);
   if (prefs.success && prefs.data) {
@@ -356,9 +412,29 @@ async function sendReminderIfAllowed(
     ...data,
     booking_id: bookingId,
     userEmail:  email ?? undefined,
-  });
+  }, { eventId: deliveryKey });
 
   return result.success;
+}
+
+type ReminderScheduleReference = {
+  status: 'Confirmed' | 'Pending' | 'Disputed';
+  field: 'check_in' | 'check_out' | 'created_at' | 'updated_at';
+  value: string;
+};
+
+async function isCurrentBookingSchedule(
+  bookingId: string,
+  reference: ReminderScheduleReference,
+): Promise<boolean> {
+  const { data, error } = await supabase
+    .from('bookings')
+    .select('status, check_in, check_out, created_at, updated_at')
+    .eq('id', bookingId)
+    .maybeSingle();
+
+  if (error) throw new Error(error.message);
+  return data?.status === reference.status && data[reference.field] === reference.value;
 }
 
 // ─── Per-user send gate (quiet hours + mark + deliver) ────────────────────────
@@ -369,8 +445,9 @@ async function sendReminderIfAllowed(
  * Flow:
  *  1. Check whether this reminder has already been sent (read-only).
  *  2. Fetch preferences; if quiet hours are active, defer (do NOT mark sent).
- *  3. Atomically mark as sent via unique-constraint INSERT.
- *  4. Deliver the notification.
+ *  3. Create the notification with a stable event id so notification and
+ *     email retries are idempotent.
+ *  4. Persist the sent reminder record.
  *
  * Mutates `result` in place.
  */
@@ -380,12 +457,18 @@ async function processOneReminder(
   reminderType:    ReminderType,
   data:            Record<string, unknown>,
   result:          ReminderResult,
-  scheduleVersion: string = 'v1',
+  scheduleReference: ReminderScheduleReference,
+  scheduleVersion: number,
   scheduledForUtc?: Date,
   sourceTimezone?: string,
 ): Promise<void> {
   const alreadySent = await isReminderSent(bookingId, reminderType, scheduleVersion);
   if (alreadySent) {
+    result.skipped++;
+    return;
+  }
+
+  if (!await isCurrentBookingSchedule(bookingId, scheduleReference)) {
     result.skipped++;
     return;
   }
@@ -397,17 +480,21 @@ async function processOneReminder(
     return;
   }
 
-  // Atomic gate: mark first to prevent concurrent duplicate delivery
-  const marked = await markReminderSent(
-    bookingId, reminderType, scheduleVersion, scheduledForUtc, sourceTimezone,
-  );
-  if (!marked) {
-    result.skipped++; // lost the race to a concurrent scheduler instance
+  const deliveryKey = buildDeliveryKey(bookingId, reminderType, scheduleVersion);
+  const sent = await sendReminderIfAllowed(userId, bookingId, data, deliveryKey);
+  if (!sent) {
+    result.skipped++;
     return;
   }
 
-  const sent = await sendReminderIfAllowed(userId, bookingId, data);
-  sent ? result.sent++ : result.skipped++;
+  const recorded = await markReminderSent(
+    bookingId, reminderType, scheduleVersion, scheduledForUtc, sourceTimezone,
+  );
+  if (!recorded) {
+    result.skipped++;
+    return;
+  }
+  result.sent++;
 }
 
 // ─── Reminder processors ──────────────────────────────────────────────────────
@@ -426,23 +513,26 @@ async function processCheckInReminders(
       `id, tenant_id, check_in, check_out, total_price, guest_count, status, updated_at,
        properties ( title, owner_id, timezone )`,
     )
-    .gte('check_in', now.toISOString().slice(0, 10))
-    .lte('check_in', windowEnd.toISOString().slice(0, 10))
+    .gte('check_in', shiftUtcDate(now, -1))
+    .lte('check_in', shiftUtcDate(windowEnd, 1))
     .not('status', 'eq', 'Cancelled')
     .not('status', 'eq', 'Superseded');
 
-  if (error || !bookings) return;
+  if (error) {
+    result.errors++;
+    return;
+  }
+  if (!bookings) return;
 
   for (const booking of bookings as Array<{
     id: string; tenant_id: string; check_in: string; check_out: string;
     total_price: number; guest_count: number; status: string; updated_at: string;
     properties: { title: string; owner_id: string; timezone?: string | null } | null;
   }>) {
-    if (SUPPRESSED_STATUSES.has(booking.status)) continue;
+    if (booking.status !== 'Confirmed' || SUPPRESSED_STATUSES.has(booking.status)) continue;
 
     const propertyTitle = booking.properties?.title ?? 'your rental';
     const ownerId       = booking.properties?.owner_id;
-    const scheduleVersion = computeScheduleVersion(booking);
     const notifData     = {
       propertyTitle,
       checkIn:    booking.check_in,
@@ -458,11 +548,19 @@ async function processCheckInReminders(
     );
     const tenantScheduled = localDateTimeToUtc(booking.check_in, anchorHour, 0, tenantTz);
 
-    try {
-      await processOneReminder(booking.id, booking.tenant_id, 'checkin_tenant',
-        { ...notifData, role: 'tenant', event: 'check_in', timezone: tenantTz },
-        result, scheduleVersion, tenantScheduled, tenantTz);
-    } catch { result.errors++; }
+    if (isLocalAnchorDue(booking.check_in, tenantTz, now, anchorHour)) {
+      try {
+        await processOneReminder(
+          booking.id, booking.tenant_id, 'checkin_tenant',
+          { ...notifData, role: 'tenant', event: 'check_in', timezone: tenantTz },
+          result, { status: 'Confirmed', field: 'check_in', value: booking.check_in },
+          computeScheduleVersion(booking, 'checkin_tenant', tenantTz, anchorHour),
+          tenantScheduled, tenantTz,
+        );
+      } catch { result.errors++; }
+    } else {
+      result.skipped++;
+    }
 
     if (ownerId) {
       const hostPrefs = await getPreferences(ownerId);
@@ -471,11 +569,19 @@ async function processCheckInReminders(
         hostPrefs.success ? hostPrefs.data?.quiet_hours_timezone : undefined,
       );
       const hostScheduled = localDateTimeToUtc(booking.check_in, anchorHour, 0, hostTz);
-      try {
-        await processOneReminder(booking.id, ownerId, 'checkin_host',
-          { ...notifData, role: 'host', event: 'check_in', timezone: hostTz },
-          result, scheduleVersion, hostScheduled, hostTz);
-      } catch { result.errors++; }
+      if (isLocalAnchorDue(booking.check_in, hostTz, now, anchorHour)) {
+        try {
+          await processOneReminder(
+            booking.id, ownerId, 'checkin_host',
+            { ...notifData, role: 'host', event: 'check_in', timezone: hostTz },
+            result, { status: 'Confirmed', field: 'check_in', value: booking.check_in },
+            computeScheduleVersion(booking, 'checkin_host', hostTz, anchorHour),
+            hostScheduled, hostTz,
+          );
+        } catch { result.errors++; }
+      } else {
+        result.skipped++;
+      }
     }
   }
 }
@@ -494,23 +600,26 @@ async function processCheckOutReminders(
       `id, tenant_id, check_in, check_out, total_price, guest_count, status, updated_at,
        properties ( title, owner_id, timezone )`,
     )
-    .gte('check_out', now.toISOString().slice(0, 10))
-    .lte('check_out', windowEnd.toISOString().slice(0, 10))
+    .gte('check_out', shiftUtcDate(now, -1))
+    .lte('check_out', shiftUtcDate(windowEnd, 1))
     .not('status', 'eq', 'Cancelled')
     .not('status', 'eq', 'Superseded');
 
-  if (error || !bookings) return;
+  if (error) {
+    result.errors++;
+    return;
+  }
+  if (!bookings) return;
 
   for (const booking of bookings as Array<{
     id: string; tenant_id: string; check_in: string; check_out: string;
     total_price: number; guest_count: number; status: string; updated_at: string;
     properties: { title: string; owner_id: string; timezone?: string | null } | null;
   }>) {
-    if (SUPPRESSED_STATUSES.has(booking.status)) continue;
+    if (booking.status !== 'Confirmed' || SUPPRESSED_STATUSES.has(booking.status)) continue;
 
     const propertyTitle = booking.properties?.title ?? 'your rental';
     const ownerId       = booking.properties?.owner_id;
-    const scheduleVersion = computeScheduleVersion(booking);
     const notifData     = {
       propertyTitle,
       checkIn:    booking.check_in,
@@ -526,11 +635,19 @@ async function processCheckOutReminders(
     );
     const tenantScheduled = localDateTimeToUtc(booking.check_out, anchorHour, 0, tenantTz);
 
-    try {
-      await processOneReminder(booking.id, booking.tenant_id, 'checkout_tenant',
-        { ...notifData, role: 'tenant', event: 'check_out', timezone: tenantTz },
-        result, scheduleVersion, tenantScheduled, tenantTz);
-    } catch { result.errors++; }
+    if (isLocalAnchorDue(booking.check_out, tenantTz, now, anchorHour)) {
+      try {
+        await processOneReminder(
+          booking.id, booking.tenant_id, 'checkout_tenant',
+          { ...notifData, role: 'tenant', event: 'check_out', timezone: tenantTz },
+          result, { status: 'Confirmed', field: 'check_out', value: booking.check_out },
+          computeScheduleVersion(booking, 'checkout_tenant', tenantTz, anchorHour),
+          tenantScheduled, tenantTz,
+        );
+      } catch { result.errors++; }
+    } else {
+      result.skipped++;
+    }
 
     if (ownerId) {
       const hostPrefs = await getPreferences(ownerId);
@@ -539,11 +656,19 @@ async function processCheckOutReminders(
         hostPrefs.success ? hostPrefs.data?.quiet_hours_timezone : undefined,
       );
       const hostScheduled = localDateTimeToUtc(booking.check_out, anchorHour, 0, hostTz);
-      try {
-        await processOneReminder(booking.id, ownerId, 'checkout_host',
-          { ...notifData, role: 'host', event: 'check_out', timezone: hostTz },
-          result, scheduleVersion, hostScheduled, hostTz);
-      } catch { result.errors++; }
+      if (isLocalAnchorDue(booking.check_out, hostTz, now, anchorHour)) {
+        try {
+          await processOneReminder(
+            booking.id, ownerId, 'checkout_host',
+            { ...notifData, role: 'host', event: 'check_out', timezone: hostTz },
+            result, { status: 'Confirmed', field: 'check_out', value: booking.check_out },
+            computeScheduleVersion(booking, 'checkout_host', hostTz, anchorHour),
+            hostScheduled, hostTz,
+          );
+        } catch { result.errors++; }
+      } else {
+        result.skipped++;
+      }
     }
   }
 }
@@ -551,10 +676,9 @@ async function processCheckOutReminders(
 /**
  * Remind tenants whose payment deadline is approaching.
  *
- * Targets bookings in `Pending` status whose `created_at` is more than
- * (48 - leadHours) hours in the past, meaning the deadline is within the
- * lead-time window. Adjust `REMINDER_PAYMENT_HOURS` to control how early
- * the reminder fires.
+ * The deadline is 48 hours after creation. The reminder is due at
+ * `deadline - leadHours`; the query includes due reminders whose deadline has
+ * not yet passed, allowing a late worker retry without repeating delivery.
  */
 async function processPaymentDeadlineReminders(
   leadHours: number,
@@ -562,8 +686,10 @@ async function processPaymentDeadlineReminders(
 ): Promise<void> {
   // Payment deadline = 48 h after booking creation.
   // We fire a reminder when the deadline is ≤ leadHours away.
-  const deadlineWindowStart = new Date(Clock.now() - (48 - leadHours) * 3_600_000);
-  const deadlineWindowEnd   = new Date(Clock.now() - (48 - leadHours - 1) * 3_600_000);
+  const now = Clock.now();
+  const reminderOffsetHours = Math.max(0, 48 - leadHours);
+  const latestCreatedAt = new Date(now - reminderOffsetHours * 3_600_000);
+  const earliestCreatedAt = new Date(now - 48 * 3_600_000);
 
   const { data: bookings, error } = await supabase
     .from('bookings')
@@ -572,10 +698,14 @@ async function processPaymentDeadlineReminders(
        properties ( title, owner_id, timezone )`,
     )
     .eq('status', 'Pending')
-    .gte('created_at', deadlineWindowStart.toISOString())
-    .lte('created_at', deadlineWindowEnd.toISOString());
+    .gte('created_at', earliestCreatedAt.toISOString())
+    .lte('created_at', latestCreatedAt.toISOString());
 
-  if (error || !bookings) return;
+  if (error) {
+    result.errors++;
+    return;
+  }
+  if (!bookings) return;
 
   for (const booking of bookings as Array<{
     id: string; tenant_id: string; check_in: string; check_out: string;
@@ -583,10 +713,9 @@ async function processPaymentDeadlineReminders(
     status: string; updated_at: string;
     properties: { title: string; owner_id: string; timezone?: string | null } | null;
   }>) {
-    if (SUPPRESSED_STATUSES.has(booking.status)) continue;
+    if (booking.status !== 'Pending' || SUPPRESSED_STATUSES.has(booking.status)) continue;
 
     const propertyTitle = booking.properties?.title ?? 'your rental';
-    const scheduleVersion = computeScheduleVersion(booking);
     const notifData     = {
       propertyTitle,
       checkIn:    booking.check_in,
@@ -601,12 +730,18 @@ async function processPaymentDeadlineReminders(
       booking.properties?.timezone,
       tenantPrefs.success ? tenantPrefs.data?.quiet_hours_timezone : undefined,
     );
-    const scheduled = new Date(new Date(booking.created_at).getTime() + 48 * 3_600_000);
+    const scheduleVersion = computeScheduleVersion(
+      booking, 'payment_deadline_tenant', tenantTz,
+    );
+    const scheduled = new Date(
+      new Date(booking.created_at).getTime() + reminderOffsetHours * 3_600_000,
+    );
 
     try {
       await processOneReminder(booking.id, booking.tenant_id, 'payment_deadline_tenant',
         { ...notifData, role: 'tenant', timezone: tenantTz },
-        result, scheduleVersion, scheduled, tenantTz);
+        result, { status: 'Pending', field: 'created_at', value: booking.created_at },
+        scheduleVersion, scheduled, tenantTz);
     } catch { result.errors++; }
   }
 }
@@ -630,18 +765,21 @@ async function processDisputeReminders(
     .eq('status', 'Disputed')
     .lte('updated_at', openSince.toISOString());
 
-  if (error || !bookings) return;
+  if (error) {
+    result.errors++;
+    return;
+  }
+  if (!bookings) return;
 
   for (const booking of bookings as Array<{
     id: string; tenant_id: string; check_in: string; check_out: string;
     total_price: number; guest_count: number; status: string; updated_at: string;
     properties: { title: string; owner_id: string; timezone?: string | null } | null;
   }>) {
-    if (SUPPRESSED_STATUSES.has(booking.status)) continue;
+    if (booking.status !== 'Disputed' || SUPPRESSED_STATUSES.has(booking.status)) continue;
 
     const propertyTitle = booking.properties?.title ?? 'your rental';
     const ownerId       = booking.properties?.owner_id;
-    const scheduleVersion = computeScheduleVersion(booking);
     const notifData     = {
       propertyTitle,
       checkIn:    booking.check_in,
@@ -657,11 +795,15 @@ async function processDisputeReminders(
       tenantPrefs.success ? tenantPrefs.data?.quiet_hours_timezone : undefined,
     );
     const tenantScheduled = new Date(new Date(booking.updated_at).getTime() + leadHours * 3_600_000);
+    const tenantScheduleVersion = computeScheduleVersion(
+      booking, 'dispute_unresolved_tenant', tenantTz,
+    );
 
     try {
       await processOneReminder(booking.id, booking.tenant_id, 'dispute_unresolved_tenant',
         { ...notifData, role: 'tenant', timezone: tenantTz },
-        result, scheduleVersion, tenantScheduled, tenantTz);
+        result, { status: 'Disputed', field: 'updated_at', value: booking.updated_at },
+        tenantScheduleVersion, tenantScheduled, tenantTz);
     } catch { result.errors++; }
 
     if (ownerId) {
@@ -671,10 +813,14 @@ async function processDisputeReminders(
         hostPrefs.success ? hostPrefs.data?.quiet_hours_timezone : undefined,
       );
       const hostScheduled = new Date(new Date(booking.updated_at).getTime() + leadHours * 3_600_000);
+      const hostScheduleVersion = computeScheduleVersion(
+        booking, 'dispute_unresolved_host', hostTz,
+      );
       try {
         await processOneReminder(booking.id, ownerId, 'dispute_unresolved_host',
           { ...notifData, role: 'host', timezone: hostTz },
-          result, scheduleVersion, hostScheduled, hostTz);
+          result, { status: 'Disputed', field: 'updated_at', value: booking.updated_at },
+          hostScheduleVersion, hostScheduled, hostTz);
       } catch { result.errors++; }
     }
   }

@@ -16,8 +16,12 @@ export default function NotificationPreferences() {
   const {
     preferences,
     isLoading,
+    error,
     isPushSupported,
     pushSubscribed,
+    pushPermission,
+    pushLoading,
+    pushError,
     updatePreferences,
     subscribeToPush,
     unsubscribeFromPush,
@@ -27,7 +31,7 @@ export default function NotificationPreferences() {
     return <div className="animate-pulse h-40 bg-gray-100 dark:bg-gray-800 rounded-xl" />;
   }
 
-  const handleToggle = async (key: 'email_notifications' | 'push_notifications') => {
+  const handleToggle = async (key: 'email_notifications') => {
     await updatePreferences({ [key]: !preferences[key] });
   };
 
@@ -48,6 +52,7 @@ export default function NotificationPreferences() {
 
   return (
     <div className="space-y-6">
+      {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
       <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-xl p-5">
         <h3 className="font-semibold text-gray-900 dark:text-white mb-4">Notification Channels</h3>
         <div className="space-y-3">
@@ -57,14 +62,24 @@ export default function NotificationPreferences() {
             checked={preferences.email_notifications}
             onChange={() => handleToggle('email_notifications')}
           />
-          {isPushSupported && (
+          {isPushSupported ? (
             <Toggle
               label="Browser push notifications"
-              description="Get instant alerts in your browser"
+              description={
+                pushPermission === 'denied'
+                  ? 'Blocked by your browser. Allow notifications in browser settings to enable push.'
+                  : 'Get instant alerts in your browser'
+              }
               checked={pushSubscribed}
+              disabled={pushLoading || pushPermission === 'denied'}
               onChange={handlePushToggle}
             />
+          ) : (
+            <p className="text-sm text-gray-500">
+              Push notifications are not supported in this browser. Email notifications remain available.
+            </p>
           )}
+          {pushError && <p role="alert" className="text-sm text-red-600">{pushError}</p>}
         </div>
       </div>
 
@@ -89,10 +104,11 @@ interface ToggleProps {
   label: string;
   description?: string;
   checked: boolean;
+  disabled?: boolean;
   onChange: () => void;
 }
 
-function Toggle({ label, description, checked, onChange }: ToggleProps) {
+function Toggle({ label, description, checked, disabled = false, onChange }: ToggleProps) {
   const id = `toggle-${label.replace(/\s+/g, '-').toLowerCase()}`;
   return (
     <div className="flex items-start justify-between gap-4">
@@ -110,6 +126,7 @@ function Toggle({ label, description, checked, onChange }: ToggleProps) {
         type="button"
         role="switch"
         aria-checked={checked}
+        disabled={disabled}
         onClick={onChange}
         className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors ${
           checked ? 'bg-blue-600' : 'bg-gray-200 dark:bg-gray-700'
