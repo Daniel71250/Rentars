@@ -9,7 +9,7 @@ export const STELLAR_NETWORKS = {
     name: 'Mainnet',
     passphrase: 'Public Global Stellar Network ; September 2015',
     horizonUrl: 'https://horizon.stellar.org',
-    sorobanRpcUrl: 'https://soroban-mainnet.stellar.org',
+    sorobanRpcUrl: 'https://soroban.stellar.org',
   },
 };
 
@@ -26,7 +26,10 @@ export function getNetworkPassphrase(network: 'testnet' | 'mainnet' = 'testnet')
  */
 export function getExpectedNetwork(): 'testnet' | 'mainnet' {
   const network = process.env.NEXT_PUBLIC_STELLAR_NETWORK;
-  return network === 'mainnet' ? 'mainnet' : 'testnet';
+  if (network !== 'testnet' && network !== 'mainnet') {
+    throw new Error('NEXT_PUBLIC_STELLAR_NETWORK must be explicitly set to testnet or mainnet');
+  }
+  return network;
 }
 
 /**

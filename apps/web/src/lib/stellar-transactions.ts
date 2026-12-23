@@ -1,5 +1,3 @@
-import * as StellarSdk from '@stellar/stellar-sdk';
-
 import { getNetworkPassphrase } from '@/lib/network-utils';
 
 // NOTE: This repo uses TrustlessWork for escrow creation/release.
@@ -9,12 +7,30 @@ import { getNetworkPassphrase } from '@/lib/network-utils';
 
 const DEFAULT_NETWORK: 'testnet' | 'mainnet' = 'testnet';
 
-export function buildEscrowFundingTransaction(
+/**
+ * Load the Stellar SDK lazily and cache the module (#1199). Building escrow
+ * transactions only happens inside the wallet/booking flow, so the SDK stays
+ * out of the initial route bundles.
+ */
+let stellarSdkPromise: Promise<typeof import('@stellar/stellar-sdk')> | null = null;
+
+async function loadStellarSdk(): Promise<typeof import('@stellar/stellar-sdk')> {
+  if (!stellarSdkPromise) {
+    stellarSdkPromise = import('@stellar/stellar-sdk');
+  }
+  return stellarSdkPromise;
+}
+
+type BuiltTransaction = { xdr: string; txHash: string };
+
+export async function buildEscrowFundingTransaction(
   escrowId: string,
   amount: string | number,
   tenantPublicKey: string,
   network: 'testnet' | 'mainnet' = DEFAULT_NETWORK,
-): { xdr: string; txHash: string } {
+): Promise<BuiltTransaction> {
+  const StellarSdk = await loadStellarSdk();
+
   // Minimal placeholder payment-like tx structure.
   // Replace with TrustlessWork required contract call / memo scheme.
   const passphrase = getNetworkPassphrase(network);
@@ -34,11 +50,13 @@ export function buildEscrowFundingTransaction(
   return { xdr, txHash };
 }
 
-export function buildEscrowReleaseTransaction(
+export async function buildEscrowReleaseTransaction(
   escrowId: string,
   ownerPublicKey: string,
   network: 'testnet' | 'mainnet' = DEFAULT_NETWORK,
-): { xdr: string; txHash: string } {
+): Promise<BuiltTransaction> {
+  const StellarSdk = await loadStellarSdk();
+
   const passphrase = getNetworkPassphrase(network);
   const sourceAccount = new StellarSdk.Account(ownerPublicKey, '0');
 
@@ -55,4 +73,3 @@ export function buildEscrowReleaseTransaction(
   const txHash = '';
   return { xdr, txHash };
 }
-

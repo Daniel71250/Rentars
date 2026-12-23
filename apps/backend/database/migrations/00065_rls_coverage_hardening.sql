@@ -25,20 +25,23 @@ DROP POLICY IF EXISTS users_update_own ON users;
 CREATE POLICY users_update_own ON users
   FOR UPDATE USING (auth.uid() = id) WITH CHECK (auth.uid() = id);
 
--- ─── messages — booking participants only ────────────────────────────────────
--- Authorization is derived from the booking row in trusted storage, never from
--- a message thread ID or any client-supplied participant identifier. A user is
--- an eligible participant only when they are the booking's tenant or host and
--- their account is still active (deleted accounts lose access). Moderators and
--- unrelated users are not participants and are denied. Because the policies
--- filter rows rather than raising errors, unauthorized reads return zero rows
--- and unauthorized writes fail without disclosing whether a thread exists.
+-- ─── messages — thread participants only ────────────────────────────────────
+-- A message row belongs to exactly two people: its sender and its recipient,
+-- scoped to the property thread they discussed. Authorization is derived from
+-- those columns in trusted storage, never from a message thread ID or any
+-- client-supplied participant identifier, so request-body identities cannot
+-- override auth.uid(). Deleted accounts lose access because their session no
+-- longer resolves to a live user. Moderators are not participants on this
+-- path — they read reported evidence through the role- and scope-gated
+-- evidence endpoint instead. Because the policies filter rows rather than
+-- raising errors, unauthorized reads return zero rows and unauthorized writes
+-- fail without disclosing whether a thread exists.
 ALTER TABLE messages ENABLE ROW LEVEL SECURITY;
 
--- Helper: is the authenticated user an eligible participant of a booking?
--- SECURITY DEFINER so the lookup is not itself subject to RLS recursion, and
--- STABLE so it can be inlined into policy predicates.
-CREATE OR REPLACE FUNCTION is_booking_participant(p_booking_id UUID)
+-- Helper: is this account still live? Deleted accounts must lose access to
+-- every message surface. SECURITY DEFINER so the lookup is not itself subject
+-- to RLS recursion, and STABLE so it can be inlined into policy predicates.
+CREATE OR REPLACE FUNCTION is_live_user(p_user_id UUID)
 RETURNS BOOLEAN
 LANGUAGE sql
 STABLE
@@ -47,71 +50,156 @@ SET search_path = public
 AS $$
   SELECT EXISTS (
     SELECT 1
-    FROM bookings b
-    JOIN users u ON u.id = auth.uid()
-    WHERE b.id = p_booking_id
-      AND (b.tenant_id = auth.uid() OR b.host_id = auth.uid())
+    FROM users u
+    WHERE u.id = p_user_id
       AND u.deleted_at IS NULL
   );
 $$;
 
-REVOKE ALL ON FUNCTION is_booking_participant(UUID) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION is_booking_participant(UUID) TO authenticated;
+REVOKE ALL ON FUNCTION is_live_user(UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION is_live_user(UUID) TO authenticated;
 
--- Read: only messages belonging to a booking the caller participates in.
+-- Helper: have these two users already exchanged messages about this property?
+-- Used by the insert policy so a sender may address either the property owner
+-- (first contact) or an existing thread counterpart, and nothing else.
+-- SECURITY DEFINER so the policy does not recurse into its own SELECT policy.
+CREATE OR REPLACE FUNCTION has_thread_history(p_property_id UUID, p_sender UUID, p_recipient UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM messages m
+    WHERE m.property_id = p_property_id
+      AND (
+        (m.sender_id = p_sender AND m.recipient_id = p_recipient)
+        OR (m.sender_id = p_recipient AND m.recipient_id = p_sender)
+      )
+  );
+$$;
+
+REVOKE ALL ON FUNCTION has_thread_history(UUID, UUID, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION has_thread_history(UUID, UUID, UUID) TO authenticated;
+
+-- Read: only the two parties of a message row may see it.
 DROP POLICY IF EXISTS messages_select_participant ON messages;
 CREATE POLICY messages_select_participant ON messages
   FOR SELECT USING (
-    is_booking_participant(booking_id)
+    is_live_user(auth.uid())
     AND (auth.uid() = sender_id OR auth.uid() = recipient_id)
   );
 
--- Send: caller must be an eligible participant and the authenticated actor
--- (request-body identities cannot override auth.uid()).
+-- Send: the authenticated actor must be the sender (a request-body senderId
+-- cannot override auth.uid()), and may address the property owner for first
+-- contact or an existing thread counterpart — never an arbitrary user.
 DROP POLICY IF EXISTS messages_insert_sender ON messages;
 CREATE POLICY messages_insert_sender ON messages
   FOR INSERT WITH CHECK (
-    is_booking_participant(booking_id)
+    is_live_user(auth.uid())
     AND auth.uid() = sender_id
+    AND (
+      EXISTS (
+        SELECT 1 FROM properties p
+        WHERE p.id = messages.property_id
+          AND p.owner_id = messages.recipient_id
+      )
+      OR has_thread_history(messages.property_id, auth.uid(), messages.recipient_id)
+    )
   );
 
--- Read state: participants may only update their own read markers, and only
--- for messages in a booking they participate in.
+-- Read state: only the two parties may update a row, which is how read_at is
+-- advanced. An unrelated user can never mark another user's messages read.
 DROP POLICY IF EXISTS messages_update_read_state ON messages;
 CREATE POLICY messages_update_read_state ON messages
   FOR UPDATE USING (
-    is_booking_participant(booking_id)
+    is_live_user(auth.uid())
     AND (auth.uid() = sender_id OR auth.uid() = recipient_id)
   )
   WITH CHECK (
-    is_booking_participant(booking_id)
+    is_live_user(auth.uid())
     AND (auth.uid() = sender_id OR auth.uid() = recipient_id)
   );
 
--- Attachments: inherit the same booking-participant scope as their message.
+-- Attachments: scoped to the thread the file belongs to. A file with no
+-- message yet is visible only to the uploader who staged it; once it is bound
+-- to a message it becomes readable by that message's two parties and nobody
+-- else, so an attachment id cannot be probed for existence.
 ALTER TABLE message_attachments ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS message_attachments_select_participant ON message_attachments;
 CREATE POLICY message_attachments_select_participant ON message_attachments
   FOR SELECT USING (
-    EXISTS (
-      SELECT 1 FROM messages m
-      WHERE m.id = message_attachments.message_id
-        AND is_booking_participant(m.booking_id)
-        AND (auth.uid() = m.sender_id OR auth.uid() = m.recipient_id)
+    is_live_user(auth.uid())
+    AND (
+      auth.uid() = uploader_id
+      OR EXISTS (
+        SELECT 1 FROM messages m
+        WHERE m.id = message_attachments.message_id
+          AND (m.sender_id = auth.uid() OR m.recipient_id = auth.uid())
+      )
     )
   );
 
 DROP POLICY IF EXISTS message_attachments_insert_participant ON message_attachments;
 CREATE POLICY message_attachments_insert_participant ON message_attachments
   FOR INSERT WITH CHECK (
-    EXISTS (
-      SELECT 1 FROM messages m
-      WHERE m.id = message_attachments.message_id
-        AND is_booking_participant(m.booking_id)
-        AND auth.uid() = m.sender_id
+    is_live_user(auth.uid())
+    AND auth.uid() = uploader_id
+    AND (
+      message_id IS NULL
+      OR EXISTS (
+        SELECT 1 FROM messages m
+        WHERE m.id = message_attachments.message_id
+          AND m.property_id = message_attachments.property_id
+          AND (m.sender_id = auth.uid() OR m.recipient_id = auth.uid())
+      )
     )
   );
+
+DROP POLICY IF EXISTS message_attachments_delete_uploader ON message_attachments;
+CREATE POLICY message_attachments_delete_uploader ON message_attachments
+  FOR DELETE USING (auth.uid() = uploader_id);
+
+-- ─── read state — own acknowledgements only ─────────────────────────────────
+-- Read state is per-user and never inferred from a thread ID. A user may only
+-- record their own read acknowledgements, and only for messages actually
+-- addressed to them, so no caller can mark another user's messages read or
+-- move another user's thread cursor.
+ALTER TABLE message_read_markers ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS message_read_markers_select_own ON message_read_markers;
+CREATE POLICY message_read_markers_select_own ON message_read_markers
+  FOR SELECT USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS message_read_markers_insert_own ON message_read_markers;
+CREATE POLICY message_read_markers_insert_own ON message_read_markers
+  FOR INSERT WITH CHECK (
+    is_live_user(auth.uid())
+    AND auth.uid() = user_id
+    AND EXISTS (
+      SELECT 1 FROM messages m
+      WHERE m.id = message_read_markers.message_id
+        AND m.recipient_id = auth.uid()
+    )
+  );
+
+ALTER TABLE message_read_cursors ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS message_read_cursors_select_own ON message_read_cursors;
+CREATE POLICY message_read_cursors_select_own ON message_read_cursors
+  FOR SELECT USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS message_read_cursors_insert_own ON message_read_cursors;
+CREATE POLICY message_read_cursors_insert_own ON message_read_cursors
+  FOR INSERT WITH CHECK (is_live_user(auth.uid()) AND auth.uid() = user_id);
+
+DROP POLICY IF EXISTS message_read_cursors_update_own ON message_read_cursors;
+CREATE POLICY message_read_cursors_update_own ON message_read_cursors
+  FOR UPDATE USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
 
 -- ─── reviews — authenticated read, author writes ────────────────────────────
 ALTER TABLE reviews ENABLE ROW LEVEL SECURITY;
@@ -246,6 +334,9 @@ ALTER TABLE blockchain_logs       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE booking_modifications ENABLE ROW LEVEL SECURITY;
 ALTER TABLE booking_reminders     ENABLE ROW LEVEL SECURITY;
 ALTER TABLE probe_results         ENABLE ROW LEVEL SECURITY;
+-- Message rate-limit counters are written only by the backend through the
+-- service role; a client key must never be able to reset its own budget.
+ALTER TABLE message_daily_counts  ENABLE ROW LEVEL SECURITY;
 
 -- ─── Verification helper ─────────────────────────────────────────────────────
 -- Lists any table in the public schema still missing RLS, so CI can fail fast

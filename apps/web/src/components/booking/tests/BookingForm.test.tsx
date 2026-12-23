@@ -93,6 +93,10 @@ function makePricingResponse(
     platform_fee: DEFAULT_PRICE * nights * 0.05,
     total: DEFAULT_PRICE * nights,
     breakdown,
+    // Complete quote so the submit path passes its quote-integrity gates.
+    quote_id: 'quote-test-1',
+    quote_token: 'quote-token-test',
+    expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
   };
 }
 
@@ -742,6 +746,84 @@ describe('BookingForm edge cases', () => {
           totalPrice: 300,
         }),
       );
+    });
+  });
+
+  // ── In-flight booking marker (#1197) ────────────────────────────────────
+
+  it('marks the form while a booking submit is in flight and clears it after', async () => {
+    let resolveSubmit!: () => void;
+    defaultProps.onSubmit = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+
+    const user = userEvent.setup();
+    render(<BookingForm {...defaultProps} />);
+
+    await user.type(screen.getByLabelText(/check-in/i), '2027-06-10');
+    await user.type(screen.getByLabelText(/check-out/i), '2027-06-13');
+
+    await waitFor(() =>
+      expect(screen.getByText(/300 usdc/i)).toBeInTheDocument(),
+    );
+
+    const form = screen.getByRole('button', { name: /book now/i }).closest('form')!;
+    expect(form.getAttribute('data-rentars-booking-in-progress')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: /book now/i }));
+
+    await waitFor(() => {
+      expect(
+        form.getAttribute('data-rentars-booking-in-progress'),
+      ).toBe('true');
+    });
+
+    await act(async () => {
+      resolveSubmit();
+    });
+
+    await waitFor(() => {
+      expect(form.getAttribute('data-rentars-booking-in-progress')).toBeNull();
+    });
+  });
+
+  it('exposes the busy marker as a queryable attribute selector for the SW registrar', async () => {
+    let resolveSubmit!: () => void;
+    defaultProps.onSubmit = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+
+    const user = userEvent.setup();
+    render(<BookingForm {...defaultProps} />);
+
+    await user.type(screen.getByLabelText(/check-in/i), '2027-06-10');
+    await user.type(screen.getByLabelText(/check-out/i), '2027-06-13');
+    await waitFor(() =>
+      expect(screen.getByText(/300 usdc/i)).toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByRole('button', { name: /book now/i }));
+
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-rentars-booking-in-progress="true"]'),
+      ).not.toBeNull();
+    });
+
+    await act(async () => {
+      resolveSubmit();
+    });
+
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-rentars-booking-in-progress="true"]'),
+      ).toBeNull();
     });
   });
 });

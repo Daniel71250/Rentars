@@ -55,6 +55,3 @@ CREATE INDEX IF NOT EXISTS idx_reports_target ON reports(target_type, target_id)
 CREATE INDEX IF NOT EXISTS idx_reports_reporter ON reports(reporter_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_reports_resolved_by ON reports(resolved_by) WHERE resolved_by IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_reports_last_reported_at ON reports(dedup_key, last_reported_at DESC);
-</｜｜DSML｜｜ parameter>
-</｜｜DSML｜｜ invoke>
-</｜｜DSML｜｜ calls>

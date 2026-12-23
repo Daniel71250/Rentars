@@ -1,6 +1,7 @@
 import { supabase } from '../config/supabase.js';
 import { emailService } from './email.service.js';
 import { buildPreferenceUrlForUser } from './preferenceToken.js';
+import { stripDisputeInternalFields } from './disputePolicy.js';
 import type { ServiceResponse } from './index.js';
 import { decodeCursor, buildCursorPage } from '../utils/cursor.js';
 import type { PaginatedResult } from '../types/pagination.js';
@@ -11,7 +12,7 @@ import {
 } from '../metrics/index.js';
 
 /** Delivery channels tracked by the notification workflow metric. */
-type NotificationChannel = 'in_app' | 'email' | 'push';
+export type NotificationChannel = 'in_app' | 'email' | 'push';
 /** Bounded outcome vocabulary for notification delivery events. */
 type NotificationOutcome = 'enqueued' | 'sent' | 'failed' | 'suppressed';
 
@@ -160,6 +161,7 @@ export type NotificationType =
   | 'booking_modification_accepted'
   | 'booking_modification_declined'
   | 'payment_received'
+  | 'payment_failed'
   | 'booking_reminder'
   | 'review_requested'
   | 'review_submitted'
@@ -176,7 +178,8 @@ export type NotificationType =
   | 'dispute_decision_recorded'
   | 'dispute_settlement_pending'
   | 'dispute_settlement_completed'
-  | 'dispute_settlement_failed';
+  | 'dispute_settlement_failed'
+  | 'property_updated';
 
 /** Coarse bucket used for filtering the notification list. */
 export type NotificationCategory =
@@ -187,6 +190,7 @@ export type NotificationCategory =
   | 'message'
   | 'moderation'
   | 'social'
+  | 'account'
   | 'system';
 
 export const VALID_NOTIFICATION_CATEGORIES: ReadonlyArray<NotificationCategory> = [
@@ -197,8 +201,23 @@ export const VALID_NOTIFICATION_CATEGORIES: ReadonlyArray<NotificationCategory> 
   'message',
   'moderation',
   'social',
+  'account',
   'system',
 ];
+
+const USER_DELETE_PROTECTED_TYPES = [
+  'payment_received',
+  'payment_failed',
+  'booking_disputed',
+  'dispute_initiated',
+  'dispute_under_review',
+  'dispute_decision_recorded',
+  'dispute_settlement_pending',
+  'dispute_settlement_completed',
+  'dispute_settlement_failed',
+];
+const USER_DELETE_PROTECTED_TYPE_FILTER =
+  `(${USER_DELETE_PROTECTED_TYPES.map((type) => `"${type}"`).join(',')})`;
 
 /**
  * Map a notification type to its coarse category bucket.
@@ -218,6 +237,7 @@ export function categoryForType(type: NotificationType): NotificationCategory {
     case 'booking_modification_declined':
       return 'booking';
     case 'payment_received':
+    case 'payment_failed':
       return 'payment';
     case 'review_requested':
     case 'review_submitted':
@@ -275,6 +295,67 @@ export interface NotificationPreferences {
   updated_at?: string;
 }
 
+/**
+ * Transactional and operational notices that users cannot disable.
+ * Optional alerts are controlled by notification_types and channel masters.
+ */
+export const REQUIRED_NOTIFICATION_TYPES: ReadonlyArray<NotificationType> = [
+  'booking_created',
+  'booking_confirmed',
+  'booking_cancelled',
+  'booking_completed',
+  'booking_expired',
+  'booking_modification_requested',
+  'booking_modification_accepted',
+  'booking_modification_declined',
+  'payment_received',
+  'dispute_initiated',
+  'dispute_under_review',
+  'dispute_decision_recorded',
+  'dispute_settlement_pending',
+  'dispute_settlement_completed',
+  'dispute_settlement_failed',
+  'system_alert',
+] as const;
+
+export type NotificationPreferenceDecisionReason =
+  | 'required'
+  | 'channel_disabled'
+  | 'type_disabled'
+  | 'enabled';
+
+export interface NotificationPreferenceDecision {
+  allowed: boolean;
+  reason: NotificationPreferenceDecisionReason;
+  required: boolean;
+}
+
+/**
+ * Canonical dispatch-time preference evaluation. Mandatory types override
+ * optional type and channel preferences; optional types require both the
+ * channel master and the per-type setting (where present).
+ */
+export function evaluateNotificationPreference(
+  preferences: NotificationPreferences | null | undefined,
+  type: NotificationType,
+  channel: NotificationChannel,
+): NotificationPreferenceDecision {
+  const required = (REQUIRED_NOTIFICATION_TYPES as readonly NotificationType[]).includes(type);
+  if (required) return { allowed: true, reason: 'required', required: true };
+  if (!preferences) return { allowed: true, reason: 'enabled', required: false };
+
+  if (channel === 'email' && !preferences.email_notifications) {
+    return { allowed: false, reason: 'channel_disabled', required: false };
+  }
+  if (channel === 'push' && !preferences.push_notifications) {
+    return { allowed: false, reason: 'channel_disabled', required: false };
+  }
+  if (preferences.notification_types[type] === false) {
+    return { allowed: false, reason: 'type_disabled', required: false };
+  }
+  return { allowed: true, reason: 'enabled', required: false };
+}
+
 export interface ScheduledNotification {
   userId: string;
   type: NotificationType;
@@ -314,6 +395,7 @@ const EMAIL_TEMPLATES: Partial<Record<NotificationType, string>> = {
   system_alert: 'System Alert',
   report_created: 'New Report Submitted',
   message_received: 'New Message',
+  property_updated: 'Property Update — Action May Be Required',
 };
 
 const VALID_NOTIFICATION_TYPES: ReadonlyArray<NotificationType> = [
@@ -327,6 +409,7 @@ const VALID_NOTIFICATION_TYPES: ReadonlyArray<NotificationType> = [
   'booking_modification_accepted',
   'booking_modification_declined',
   'payment_received',
+  'payment_failed',
   'booking_reminder',
   'review_requested',
   'review_submitted',
@@ -344,6 +427,7 @@ const VALID_NOTIFICATION_TYPES: ReadonlyArray<NotificationType> = [
   'dispute_settlement_pending',
   'dispute_settlement_completed',
   'dispute_settlement_failed',
+  'property_updated',
 ];
 
 /**
@@ -425,6 +509,9 @@ export async function createNotification(
 ): Promise<ServiceResponse<Notification>> {
   if (!VALID_NOTIFICATION_TYPES.includes(type)) {
     return { success: false, error: `Unknown notification type: ${type}` };
+  }
+  if (!(await shouldSendInApp(userId, type))) {
+    return { success: false, error: 'Notification suppressed by user preferences' };
   }
 
   const category = categoryForType(type);
@@ -964,17 +1051,53 @@ export async function markAllAsRead(userId: string): Promise<ServiceResponse<voi
 export async function deleteNotification(
   notificationId: string,
   userId: string
-): Promise<ServiceResponse<void>> {
-  const { error } = await supabase
+): Promise<ServiceResponse<boolean>> {
+  const { data, error } = await supabase
     .from('notifications')
     .delete()
     .eq('id', notificationId)
-    .eq('user_id', userId);
+    .eq('user_id', userId)
+    .not('category', 'in', '("payment","dispute")')
+    .not('type', 'in', USER_DELETE_PROTECTED_TYPE_FILTER)
+    .select('id');
 
   if (error) return { success: false, error: error.message };
 
   await invalidateNotificationCache(userId);
-  return { success: true };
+  return { success: true, data: (data ?? []).length > 0 };
+}
+
+/**
+ * Delete user-selected notifications without removing high-priority financial
+ * or dispute records. Ownership is enforced in the same mutation query.
+ */
+export async function deleteNotifications(
+  userId: string,
+  notificationIds: string[],
+): Promise<ServiceResponse<{ deleted: number }>> {
+  if (!userId || !userId.trim()) {
+    return { success: false, error: 'user_id is required' };
+  }
+  if (!Array.isArray(notificationIds) || notificationIds.length === 0) {
+    return { success: false, error: 'notificationIds must be a non-empty array' };
+  }
+  if (notificationIds.length > 500) {
+    return { success: false, error: 'Cannot delete more than 500 notifications at once' };
+  }
+
+  const { data, error } = await supabase
+    .from('notifications')
+    .delete()
+    .eq('user_id', userId)
+    .in('id', notificationIds)
+    .not('category', 'in', '("payment","dispute")')
+    .not('type', 'in', USER_DELETE_PROTECTED_TYPE_FILTER)
+    .select('id');
+
+  if (error) return { success: false, error: error.message };
+
+  await invalidateNotificationCache(userId);
+  return { success: true, data: { deleted: data?.length ?? 0 } };
 }
 
 export async function deleteAllNotifications(userId: string): Promise<ServiceResponse<number>> {
@@ -985,6 +1108,7 @@ export async function deleteAllNotifications(userId: string): Promise<ServiceRes
     .delete()
     .eq('user_id', userId)
     .not('category', 'in', '("payment","dispute")')
+    .not('type', 'in', USER_DELETE_PROTECTED_TYPE_FILTER)
     .select('id');
 
   if (error) return { success: false, error: error.message };
@@ -1006,13 +1130,21 @@ export async function deleteAllNotifications(userId: string): Promise<ServiceRes
  * guarantees the badge converges to the persisted state after retries and
  * refreshes, and that duplicate realtime events cannot inflate the count.
  */
-export async function getUnreadCount(userId: string): Promise<ServiceResponse<number>> {
-  const { count, error } = await supabase
+export async function getUnreadCount(
+  userId: string,
+  category?: NotificationCategory | null,
+): Promise<ServiceResponse<number>> {
+  let query = supabase
     .from('notifications')
     .select('id', { count: 'exact', head: true })
     .eq('user_id', userId)
     .eq('read', false);
 
+  if (category && VALID_NOTIFICATION_CATEGORIES.includes(category)) {
+    query = query.eq('category', category);
+  }
+
+  const { count, error } = await query;
   if (error) return { success: false, error: error.message };
   return { success: true, data: count ?? 0 };
 }
@@ -1156,28 +1288,26 @@ export async function updatePreferences(
 
 async function shouldSendEmail(userId: string, type: NotificationType): Promise<boolean> {
   const prefsResult = await getPreferences(userId);
-  if (!prefsResult.success || !prefsResult.data) return true;
-  const prefs = prefsResult.data;
-  if (!prefs.email_notifications) return false;
-  const typeEnabled = prefs.notification_types[type];
-  return typeEnabled !== false;
+  if (!prefsResult.success || !prefsResult.data) {
+    return evaluateNotificationPreference(undefined, type, 'email').allowed;
+  }
+  return evaluateNotificationPreference(prefsResult.data, type, 'email').allowed;
 }
 
 async function shouldSendPush(userId: string, type: NotificationType): Promise<boolean> {
   const prefsResult = await getPreferences(userId);
-  if (!prefsResult.success || !prefsResult.data) return true;
-  const prefs = prefsResult.data;
-  if (!prefs.push_notifications) return false;
-  const typeEnabled = prefs.notification_types[type];
-  return typeEnabled !== false;
+  if (!prefsResult.success || !prefsResult.data) {
+    return evaluateNotificationPreference(undefined, type, 'push').allowed;
+  }
+  return evaluateNotificationPreference(prefsResult.data, type, 'push').allowed;
 }
 
 export async function shouldSendInApp(userId: string, type: NotificationType): Promise<boolean> {
   const prefsResult = await getPreferences(userId);
-  if (!prefsResult.success || !prefsResult.data) return true;
-  const prefs = prefsResult.data;
-  const typeEnabled = prefs.notification_types[type];
-  return typeEnabled !== false;
+  if (!prefsResult.success || !prefsResult.data) {
+    return evaluateNotificationPreference(undefined, type, 'in_app').allowed;
+  }
+  return evaluateNotificationPreference(prefsResult.data, type, 'in_app').allowed;
 }
 
 export async function createNotificationWithEmail(
@@ -1185,7 +1315,7 @@ export async function createNotificationWithEmail(
   type: NotificationType,
   data: Record<string, unknown>,
   options?: CreateNotificationOptions,
-): Promise<ServiceResponse<Notification>> {
+): Promise<ServiceResponse<Notification | null>> {
   // Message notifications carry a stable message ID for realtime dedup.
   // Delivering (or emailing) a notification never marks the message read.
   const normalizedOptions: CreateNotificationOptions | undefined =
@@ -1200,8 +1330,11 @@ export async function createNotificationWithEmail(
         }
       : options;
 
-  const result = await createNotification(userId, type, data, normalizedOptions);
-  if (!result.success) return result;
+  let notification: Notification | null = null;
+  if (await shouldSendInApp(userId, type)) {
+    const result = await createNotification(userId, type, data, normalizedOptions);
+    if (result.success) notification = result.data;
+  }
 
   const sendEmail = await shouldSendEmail(userId, type);
   if (sendEmail && data.userEmail) {
@@ -1222,21 +1355,23 @@ export async function createNotificationWithEmail(
     // Enqueue a durable delivery attempt instead of sending inline so
     // transient provider errors are retried without duplicating the
     // notification. Dedupe on the notification id so retries are idempotent.
-    const dedupeKey = `email:${result.data.id}`;
+    const dedupeKey = notification
+      ? `email:${notification.id}`
+      : `email:${type}:${normalizedOptions?.eventId ?? String(data.booking_id ?? data.messageId ?? userId)}`;
     const attemptResult = await enqueueDeliveryAttempt(
       userId,
       'email',
       type,
       emailData,
       dedupeKey,
-      result.data.id,
+      notification?.id ?? null,
     );
     if (!attemptResult.success) {
       recordNotificationEvent('email', 'failed');
     }
   }
 
-  return result;
+  return { success: true, data: notification };
 }
 
 export async function sendBatchedNotifications(
@@ -1286,22 +1421,24 @@ export async function createNotificationWithAllChannels(
         }
       : options;
 
-  const inAppResult = await createNotification(userId, type, data, normalizedOptions);
-  if (!inAppResult.success) {
-    return { success: false, error: inAppResult.error };
+  const inAppAllowed = await shouldSendInApp(userId, type);
+  let notificationId: string | undefined;
+  if (inAppAllowed) {
+    const inAppResult = await createNotification(userId, type, data, normalizedOptions);
+    if (inAppResult.success) {
+      notificationId = inAppResult.data.id;
+      await enqueueDeliveryAttempt(
+        userId,
+        'in_app',
+        type,
+        data,
+        `in_app:${notificationId}`,
+        notificationId,
+      );
+    }
   }
 
-  const notificationId = inAppResult.data.id;
-
-  // Durable in-app delivery attempt (deduped on the notification id).
-  await enqueueDeliveryAttempt(
-    userId,
-    'in_app',
-    type,
-    data,
-    `in_app:${notificationId}`,
-    notificationId,
-  );
+  const fallbackDedupe = `${type}:${normalizedOptions?.eventId ?? String(data.booking_id ?? data.messageId ?? userId)}`;
 
   const emailShouldSend = await shouldSendEmail(userId, type);
   if (emailShouldSend && data.userEmail) {
@@ -1319,8 +1456,8 @@ export async function createNotificationWithAllChannels(
       'email',
       type,
       emailData,
-      `email:${notificationId}`,
-      notificationId,
+      notificationId ? `email:${notificationId}` : `email:${fallbackDedupe}`,
+      notificationId ?? null,
     );
   }
 
@@ -1331,8 +1468,8 @@ export async function createNotificationWithAllChannels(
       'push',
       type,
       data,
-      `push:${notificationId}`,
-      notificationId,
+      notificationId ? `push:${notificationId}` : `push:${fallbackDedupe}`,
+      notificationId ?? null,
     );
   }
 
@@ -1386,31 +1523,10 @@ const DISPUTE_STAGE_NOTIFICATION_TYPE: Record<DisputeTimelineStage, Notification
 };
 
 /**
- * Fields that must never be forwarded to participants from dispute records.
- * Reviewer notes, evidence and internal identifiers stay server-side.
- */
-const DISPUTE_INTERNAL_KEYS = [
-  'evidence',
-  'evidenceUrls',
-  'evidence_urls',
-  'reviewerNotes',
-  'reviewer_notes',
-  'reviewerId',
-  'reviewer_id',
-  'internalNotes',
-  'internal_notes',
-  'adminNotes',
-  'admin_notes',
-  'resolutionNotes',
-  'resolution_notes',
-  'internalNote',
-  'supportLink',
-] as const;
-
-/**
  * Build a participant-safe payload for a dispute timeline notification.
  * Only whitelisted, participant-facing fields are copied; anything else
- * (evidence, reviewer notes, internal identifiers) is dropped.
+ * (evidence, reviewer notes, internal identifiers) is dropped via the shared
+ * dispute policy redaction (`stripDisputeInternalFields`).
  */
 export function buildDisputeTimelinePayload(
   stage: DisputeTimelineStage,
@@ -1442,10 +1558,8 @@ export function buildDisputeTimelinePayload(
     if (input[key] !== undefined) payload[key] = input[key];
   }
 
-  // Defensive: strip any internal keys that slipped through.
-  for (const key of DISPUTE_INTERNAL_KEYS) {
-    delete payload[key];
-  }
+  // Defensive: strip any internal keys that slipped through (shared policy).
+  stripDisputeInternalFields(payload);
 
   return payload;
 }

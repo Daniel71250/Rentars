@@ -1,112 +1,49 @@
 /**
  * Message service — rate-limited, property-scoped inquiries between a
- * prospective tenant and a host. No private contact info is ever exposed;
- * participants only see each other's user id.
+ * prospective tenant and a host.
  *
- * Abuse prevention (added alongside core messaging):
- *  - Block check: neither party can message if a block exists in either direction.
- *  - Per-conversation daily limit (MESSAGE_DAILY_LIMIT): throttles bursts
- *    without affecting legitimate booking communication.
- *  - Link safety: messages containing unsafe protocol links are rejected;
- *    shortener links are flagged and auto-submitted as abuse reports for review.
- *  - Content length: body is capped at 2 000 chars after sanitisation.
+ * #1152 (message delivery / unread-state consistency):
+ *  - Source of truth for read state: the durable per-user read markers
+ *    (`message_read_markers`) plus the per-thread cursor
+ *    (`message_read_cursors`). The legacy `messages.read_at` column is kept in
+ *    sync as a recipient-scoped projection so single-message queries stay cheap,
+ *    but unread counts are always computed from durable message rows — never
+ *    from notification delivery events.
+ *  - Idempotent read markers: marker inserts use ON CONFLICT DO NOTHING and
+ *    `read_at` updates only touch rows that are still unread, so retries and
+ *    duplicate realtime replays converge instead of double-applying.
+ *  - Stable event identity: every message row carries an immutable `event_id`.
+ *    Message notifications derive their `event_id` from the message id
+ *    (`message:<id>`), so a retried send/notification fan-out cannot create a
+ *    second notification or increment unread counts twice.
+ *  - Delivery is not a read receipt: creating or delivering a notification
+ *    never marks a message read; reading one thread marks only that thread.
  */
 
 import { supabase } from '../config/supabase.js';
 import { sanitizeResponse } from '../utils/sanitize.js';
 import { checkAndSanitizeLinks } from '../utils/linkSafety.js';
-import { createNotification, shouldSendInApp } from './notification.service.js';
-import { isBlocked } from './blockList.service.js';
-import { createAbuseReport } from './blockList.service.js';
+import {
+  createNotification,
+  markMessageThreadAsRead,
+  messageNotificationEventId,
+  shouldSendInApp,
+} from './notification.service.js';
+import { isBlocked, createAbuseReport } from './blockList.service.js';
 import { isUserSuspended } from './userModeration.service.js';
-import { writeAuditLog } from './auditLog.service.js';
+import { record as recordAuditLog } from './auditLog.service.js';
+import { generateSignedUrl } from './fileUpload.service.js';
 import type { ServiceResponse } from './index.js';
 
 // ─── Access control ────────────────────────────────────────────────────────────
 
 /**
  * Non-enumerating error returned whenever a caller is not an eligible
- * participant of the booking/thread. It deliberately does not distinguish
- * between "thread does not exist", "booking not found", and "not a
+ * participant of a property thread. It deliberately does not distinguish
+ * between "thread does not exist", "property not found", and "not a
  * participant", so callers cannot probe for the existence of threads.
  */
 const ACCESS_DENIED_ERROR = 'Conversation not found';
-
-/**
- * A booking is considered "active" for messaging while it is not cancelled
- * or rejected. Completed bookings remain readable (for dispute/history
- * purposes) but are closed to new messages. Deleted accounts are never
- * eligible participants.
- */
-const CLOSED_BOOKING_STATUSES = new Set(['cancelled', 'canceled', 'rejected', 'declined']);
-
-interface BookingParticipantRow {
-  id: string;
-  property_id: string;
-  tenant_id: string | null;
-  host_id: string | null;
-  status: string | null;
-}
-
-interface ResolvedBooking {
-  booking: BookingParticipantRow;
-  /** The other eligible participant (never the caller). */
-  counterpartId: string;
-  /** True when the booking is closed to new messages. */
-  isClosed: boolean;
-}
-
-/**
- * Resolve a booking from trusted storage and verify that `userId` is an
- * eligible participant. Never trusts caller-supplied participant ids.
- *
- * Returns `null` for any failure (missing booking, non-participant, deleted
- * account) so callers can respond with a single non-enumerating error.
- */
-async function resolveBookingForParticipant(
-  bookingId: string,
-  userId: string,
-): Promise<ResolvedBooking | null> {
-  if (!bookingId || !userId) return null;
-
-  const { data, error } = await supabase
-    .from('bookings')
-    .select('id, property_id, tenant_id, host_id, status')
-    .eq('id', bookingId)
-    .maybeSingle();
-
-  if (error || !data) return null;
-
-  const booking = data as BookingParticipantRow;
-
-  const isTenant = booking.tenant_id === userId;
-  const isHost = booking.host_id === userId;
-  if (!isTenant && !isHost) return null;
-
-  const counterpartId = isTenant ? booking.host_id : booking.tenant_id;
-  if (!counterpartId || counterpartId === userId) return null;
-
-  // Deleted accounts are not eligible participants. Check both sides so a
-  // deleted counterpart cannot be messaged and a deleted caller cannot read.
-  const { data: users, error: usersError } = await supabase
-    .from('users')
-    .select('id, deleted_at')
-    .in('id', [userId, counterpartId]);
-
-  if (usersError) return null;
-
-  const rows = (users ?? []) as Array<{ id: string; deleted_at: string | null }>;
-  const caller = rows.find((u) => u.id === userId);
-  const counterpart = rows.find((u) => u.id === counterpartId);
-
-  if (!caller || caller.deleted_at) return null;
-  if (!counterpart || counterpart.deleted_at) return null;
-
-  const status = (booking.status ?? '').toLowerCase();
-  const isClosed = CLOSED_BOOKING_STATUSES.has(status);
-
-  return { booking, counterpartId, isClosed };
-}
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
 
@@ -125,28 +62,40 @@ const MAX_RAW_BODY_LENGTH = 10_000;
  */
 const MESSAGE_DAILY_LIMIT = 30;
 
-/**
- * Per-user burst guard: maximum messages a single user may send across all
- * conversations within a rolling hour. Calibrated well above normal
- * conversation rates (a typical booking thread is a handful of messages).
- */
+/** Per-user burst guard across all conversations within a rolling hour. */
 const USER_HOURLY_LIMIT = 60;
 
 /** Minimum interval (ms) between two consecutive messages from the same user. */
 const USER_MIN_INTERVAL_MS = 1_000;
 
-/** Allowed report reasons for message abuse reports. */
+/** Maximum abuse reports a single user may file per rolling hour. */
+const REPORT_HOURLY_LIMIT = 20;
+
+/** Allowed report reasons — must stay within the abuse_reports reason CHECK. */
 const REPORT_REASONS = new Set([
   'spam',
   'harassment',
+  'hate_speech',
+  'phishing',
   'unsafe_link',
-  'external_payment',
-  'prohibited_content',
+  'impersonation',
+  'inappropriate_content',
   'other',
 ]);
 
 /** Roles permitted to review reported message evidence. */
 const REVIEWER_ROLES = new Set(['moderator', 'admin', 'support']);
+
+/** Attachment content types accepted for message threads. */
+const ATTACHMENT_CONTENT_TYPES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+]);
+
+/** Maximum accepted attachment size in bytes (25 MB). */
+const ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
@@ -158,10 +107,32 @@ export interface Message {
   body: string;
   read_at: string | null;
   created_at: string;
+  /** Immutable stable event identity used by realtime/notification dedup. */
+  event_id: string;
+  /** Convenience projection: true when the recipient has read this message. */
+  read?: boolean;
+}
+
+export interface ThreadSummary {
+  /** Property thread identifier (property id). */
+  threadId: string;
+  propertyId: string;
+  /** The other participant of this thread (never the caller). */
+  counterpartId: string;
+  lastMessageId: string | null;
+  lastMessageAt: string | null;
+  /** Unread messages addressed to the caller in this thread. */
+  unread: number;
+}
+
+export interface UnreadMessageCounts {
+  /** Total unread messages addressed to the user across all threads. */
+  total: number;
+  /** Unread count keyed by property thread id. */
+  threads: Record<string, number>;
 }
 
 export interface MessageReportEvidence {
-  id: string;
   report_id: string;
   message_id: string;
   property_id: string;
@@ -170,6 +141,170 @@ export interface MessageReportEvidence {
   body: string;
   message_created_at: string;
   captured_at: string;
+}
+
+export interface MessageAttachment {
+  id: string;
+  property_id: string;
+  message_id: string | null;
+  uploader_id: string;
+  file_name: string;
+  content_type: string;
+  size_bytes: number;
+  storage_path: string;
+  created_at: string;
+}
+
+interface PropertyRow {
+  id: string;
+  owner_id: string;
+  deleted_at: string | null;
+}
+
+interface UserRow {
+  id: string;
+  status: string | null;
+  deleted_at: string | null;
+}
+
+// ─── Participant / thread resolution ──────────────────────────────────────────
+
+/**
+ * Load the users relevant to a thread and verify both are eligible
+ * participants (present, not deleted). Suspended callers are still allowed to
+ * resolve — sending is blocked separately so read paths keep working.
+ */
+async function loadEligibleUsers(userIds: string[]): Promise<Map<string, UserRow>> {
+  const unique = Array.from(new Set(userIds.filter((id) => !!id)));
+  const map = new Map<string, UserRow>();
+
+  if (unique.length === 0) return map;
+
+  const { data, error } = await supabase
+    .from('users')
+    .select('id, status, deleted_at')
+    .in('id', unique);
+
+  if (error) return map;
+
+  for (const row of (data ?? []) as UserRow[]) {
+    map.set(row.id, row);
+  }
+  return map;
+}
+
+function isEligibleUser(row: UserRow | undefined): boolean {
+  if (!row) return false;
+  if (row.deleted_at) return false;
+  const status = (row.status ?? '').toLowerCase();
+  return status === '' || status === 'active' || status === 'suspended';
+}
+
+/** True when a message row exists between the two users inside the thread. */
+async function conversationExists(
+  propertyId: string,
+  userA: string,
+  userB: string,
+): Promise<boolean> {
+  const { data, error } = await supabase
+    .from('messages')
+    .select('id')
+    .eq('property_id', propertyId)
+    .or(
+      `and(sender_id.eq.${userA},recipient_id.eq.${userB}),and(sender_id.eq.${userB},recipient_id.eq.${userA})`,
+    )
+    .limit(1);
+
+  if (error) return false;
+  return ((data ?? []) as unknown[]).length > 0;
+}
+
+interface ResolvedThread {
+  propertyId: string;
+  ownerId: string;
+  /** The other eligible participant (never the caller). */
+  counterpartId: string;
+  isOwner: boolean;
+}
+
+/**
+ * Resolve a property thread and the caller's counterpart inside it.
+ *
+ * Rules:
+ *  - The property must exist and not be soft-deleted.
+ *  - The caller and counterpart must both be eligible participants.
+ *  - A non-owner caller always converses with the property owner; any
+ *    caller-supplied counterpart id is ignored (tenants cannot pick arbitrary
+ *    recipients).
+ *  - The owner may only reply to a tenant who already has a message in the
+ *    thread, so hosts cannot cold-message arbitrary users via property ids.
+ *
+ * `requireExisting` is set for every read path. It forces a non-owner caller
+ * to already have a message in the thread, so an unrelated user probing a
+ * thread id receives exactly the same non-enumerating error as a caller
+ * probing a thread that does not exist — a thread id alone never discloses
+ * whether a conversation is present.
+ */
+async function resolveThread(
+  propertyId: string,
+  userId: string,
+  requestedCounterpartId?: string | null,
+  options: { requireExisting?: boolean } = {},
+): Promise<ResolvedThread | { error: string }> {
+  if (!propertyId || !userId) return { error: ACCESS_DENIED_ERROR };
+
+  const { data: propertyData, error: propertyError } = await supabase
+    .from('properties')
+    .select('id, owner_id, deleted_at')
+    .eq('id', propertyId)
+    .maybeSingle();
+
+  if (propertyError || !propertyData) return { error: ACCESS_DENIED_ERROR };
+
+  const property = propertyData as PropertyRow;
+  if (property.deleted_at) return { error: ACCESS_DENIED_ERROR };
+  if (!property.owner_id) return { error: ACCESS_DENIED_ERROR };
+
+  const users = await loadEligibleUsers([userId, property.owner_id]);
+  const caller = users.get(userId);
+  const owner = users.get(property.owner_id);
+
+  if (!isEligibleUser(caller) || !isEligibleUser(owner)) {
+    return { error: ACCESS_DENIED_ERROR };
+  }
+
+  const isOwner = userId === property.owner_id;
+
+  if (!isOwner) {
+    // Read paths must prove participation. Without this check an unrelated
+    // caller would receive an empty success for a real thread and an error for
+    // a missing one, which is an enumeration oracle.
+    if (options.requireExisting) {
+      const known = await conversationExists(propertyId, userId, property.owner_id);
+      if (!known) return { error: ACCESS_DENIED_ERROR };
+    }
+
+    return {
+      propertyId,
+      ownerId: property.owner_id,
+      counterpartId: property.owner_id,
+      isOwner,
+    };
+  }
+
+  // Owner path: the counterpart must already be a thread participant.
+  const counterpartId = requestedCounterpartId ?? '';
+  if (!counterpartId || counterpartId === userId) return { error: ACCESS_DENIED_ERROR };
+
+  const counterpart = users.get(counterpartId) ?? (await loadEligibleUsers([counterpartId])).get(counterpartId);
+  if (!isEligibleUser(counterpart)) return { error: ACCESS_DENIED_ERROR };
+
+  const known = await conversationExists(propertyId, userId, counterpartId);
+  if (!known) {
+    return { error: ACCESS_DENIED_ERROR };
+  }
+
+  return { propertyId, ownerId: property.owner_id, counterpartId, isOwner };
 }
 
 // ─── Daily limit helpers ──────────────────────────────────────────────────────
@@ -182,9 +317,12 @@ function canonicalPair(a: string, b: string): [string, string] {
   return a < b ? [a, b] : [b, a];
 }
 
+function todayKey(): string {
+  return new Date().toISOString().slice(0, 10); // "YYYY-MM-DD"
+}
+
 /**
  * Check whether the daily message limit for this conversation has been reached.
- * Returns true if the sender may proceed.
  */
 async function checkDailyLimit(
   propertyId: string,
@@ -192,7 +330,6 @@ async function checkDailyLimit(
   recipientId: string,
 ): Promise<{ allowed: boolean; current: number }> {
   const [pa, pb] = canonicalPair(senderId, recipientId);
-  const today = new Date().toISOString().slice(0, 10); // "YYYY-MM-DD"
 
   const { data } = await supabase
     .from('message_daily_counts')
@@ -200,7 +337,7 @@ async function checkDailyLimit(
     .eq('property_id', propertyId)
     .eq('participant_a', pa)
     .eq('participant_b', pb)
-    .eq('day', today)
+    .eq('day', todayKey())
     .maybeSingle();
 
   const current = (data as { message_count: number } | null)?.message_count ?? 0;
@@ -217,7 +354,6 @@ async function incrementDailyCount(
   recipientId: string,
 ): Promise<void> {
   const [pa, pb] = canonicalPair(senderId, recipientId);
-  const today = new Date().toISOString().slice(0, 10);
 
   // Read-then-write is acceptable here: the daily limit is a soft guard,
   // not a financial boundary, so a rare race condition that lets one extra
@@ -228,7 +364,7 @@ async function incrementDailyCount(
     .eq('property_id', propertyId)
     .eq('participant_a', pa)
     .eq('participant_b', pb)
-    .eq('day', today)
+    .eq('day', todayKey())
     .maybeSingle();
 
   const current = (existing as { message_count: number } | null)?.message_count ?? 0;
@@ -238,7 +374,7 @@ async function incrementDailyCount(
       property_id: propertyId,
       participant_a: pa,
       participant_b: pb,
-      day: today,
+      day: todayKey(),
       message_count: current + 1,
       updated_at: new Date().toISOString(),
     },
@@ -250,7 +386,8 @@ async function incrementDailyCount(
 
 /**
  * Per-user rate guard: enforces a minimum interval between sends and a rolling
- * hourly cap across all conversations. Returns true if the sender may proceed.
+ * hourly cap across all conversations. Fails open on infrastructure errors so
+ * legitimate users are not blocked by storage blips.
  */
 async function checkUserRateLimit(
   senderId: string,
@@ -265,7 +402,6 @@ async function checkUserRateLimit(
     .order('created_at', { ascending: false });
 
   if (error) {
-    // Fail open on infrastructure errors so legitimate users are not blocked.
     console.error('[checkUserRateLimit] Query failed:', error.message);
     return { allowed: true };
   }
@@ -292,63 +428,156 @@ async function checkUserRateLimit(
   return { allowed: true };
 }
 
-// ─── Public API ───────────────────────────────────────────────────────────────
+// ─── Read-state helpers (durable markers + cursor) ────────────────────────────
+
+/** Marked rows for the caller: key `${message_id}` → read_at. */
+async function loadReadMarkers(
+  userId: string,
+  messageIds: string[],
+): Promise<Set<string>> {
+  const ids = Array.from(new Set(messageIds.filter((id) => !!id)));
+  const marked = new Set<string>();
+  if (ids.length === 0) return marked;
+
+  const { data, error } = await supabase
+    .from('message_read_markers')
+    .select('message_id')
+    .eq('user_id', userId)
+    .in('message_id', ids);
+
+  if (error) return marked;
+  for (const row of (data ?? []) as { message_id: string }[]) {
+    marked.add(row.message_id);
+  }
+  return marked;
+}
 
 /**
- * Send a message about a booking. The booking is resolved from trusted
- * storage and the authenticated `senderId` must be one of its eligible
- * participants; any caller-supplied `recipientId` is ignored so request-body
- * identities can never override the authenticated actor.
+ * Idempotently record read state for a set of messages addressed to `userId`:
+ *  1. insert per-user read markers (ON CONFLICT DO NOTHING),
+ *  2. advance `messages.read_at` only for rows still unread,
+ *  3. advance the per-thread cursor monotonically.
  *
- * Abuse prevention flow:
- *  1. Participant check against the booking.
- *  2. Block check (bidirectional).
- *  3. Daily per-conversation limit.
- *  4. Link safety: reject unsafe protocol links; flag shortener links.
- *  5. Sanitise body (HTML-strip + length cap).
+ * Only the message ids supplied by the caller are touched, so a message that
+ * races in between the thread fetch and the read update stays unread — that is
+ * the convergence property the unread counts rely on.
+ */
+async function applyReadState(
+  userId: string,
+  propertyId: string,
+  messages: Array<{ id: string; created_at: string; event_id?: string | null }>,
+): Promise<number> {
+  if (messages.length === 0) return 0;
+
+  const nowIso = new Date().toISOString();
+
+  // 1. Per-user markers — duplicates are no-ops.
+  const markerRows = messages.map((m) => ({
+    message_id: m.id,
+    user_id: userId,
+    read_at: nowIso,
+    source_event_id: m.event_id ?? null,
+  }));
+
+  await supabase
+    .from('message_read_markers')
+    .upsert(markerRows, { onConflict: 'message_id,user_id', ignoreDuplicates: true });
+
+  // 2. Recipient-scoped projection on the message rows themselves.
+  const messageIds = messages.map((m) => m.id);
+  const { data: updated } = await supabase
+    .from('messages')
+    .update({ read_at: nowIso })
+    .in('id', messageIds)
+    .eq('recipient_id', userId)
+    .is('read_at', null)
+    .select('id');
+
+  const applied = ((updated ?? []) as { id: string }[]).length;
+
+  // 3. Advance the per-thread cursor monotonically.
+  const newest = messages.reduce((acc, m) => {
+    const seq = Date.parse(m.created_at);
+    return Number.isFinite(seq) && seq > acc.seq ? { id: m.id, seq } : acc;
+  }, { id: messages[0].id, seq: Number.NaN });
+
+  const lastReadMessageId = Number.isFinite(newest.seq) ? newest.id : messages[messages.length - 1].id;
+  const lastReadSequence = Number.isFinite(newest.seq) ? Math.floor(newest.seq / 1000) : 0;
+
+  const { data: existingCursor } = await supabase
+    .from('message_read_cursors')
+    .select('last_read_sequence')
+    .eq('user_id', userId)
+    .eq('property_id', propertyId)
+    .maybeSingle();
+
+  const priorSequence =
+    (existingCursor as { last_read_sequence?: number } | null)?.last_read_sequence ?? 0;
+
+  if (lastReadSequence >= priorSequence) {
+    await supabase.from('message_read_cursors').upsert(
+      {
+        user_id: userId,
+        property_id: propertyId,
+        last_read_message_id: lastReadMessageId,
+        last_read_at: nowIso,
+        last_read_sequence: Math.max(lastReadSequence, priorSequence),
+        updated_at: nowIso,
+      },
+      { onConflict: 'user_id,property_id' },
+    );
+  }
+
+  return applied;
+}
+
+/** Attach the derived per-user read flag to message rows for the recipient. */
+function withReadProjection(rows: Message[], userId: string): Message[] {
+  return rows.map((m) => ({
+    ...m,
+    read: m.recipient_id === userId ? m.read_at !== null : true,
+  }));
+}
+
+// ─── Public API: send ─────────────────────────────────────────────────────────
+
+/**
+ * Send a message about a property. The thread is resolved from trusted storage
+ * and the authenticated `senderId` must be an eligible participant; any
+ * caller-supplied `recipientId` is only honoured for owner replies to an
+ * existing thread participant and can never override the resolved counterpart.
  */
 export async function sendMessage(
   senderId: string,
-  bookingId: string,
+  propertyId: string,
   body: string,
-  _recipientId?: string,
+  recipientId?: string | null,
 ): Promise<ServiceResponse<Message>> {
-  // ── Resolve booking & verify participant ─────────────────────────────────────
-  const resolved = await resolveBookingForParticipant(bookingId, senderId);
-  if (!resolved) {
-    return { success: false, error: ACCESS_DENIED_ERROR };
+  // ── Resolve thread & counterpart ────────────────────────────────────────────
+  const resolved = await resolveThread(propertyId, senderId, recipientId ?? null);
+  if ('error' in resolved) {
+    return { success: false, error: resolved.error };
   }
 
-  if (resolved.isClosed) {
-    return { success: false, error: 'This booking is closed to new messages' };
-  }
+  const { counterpartId } = resolved;
 
-  const propertyId = resolved.booking.property_id;
-  const resolvedRecipientId = resolved.counterpartId;
-
-  // ── 0. Suspension check ───────────────────────────────────────────────────────
+  // ── 0. Suspension check ────────────────────────────────────────────────────
   // Suspended accounts cannot initiate or reply to messages. Read access is
   // intentionally preserved (see getConversation) so disputes can still be
-  // reviewed by moderators and the affected parties. Restoration re-enables
-  // sending only after the moderation service clears the suspension.
-  const senderSuspended = await isUserSuspended(senderId);
-  if (senderSuspended) {
+  // reviewed by moderators and the affected parties.
+  if (await isUserSuspended(senderId)) {
     return {
       success: false,
       error: 'Your account is suspended and cannot send messages. Contact support for review.',
     };
   }
 
-  // ── 1. Block check ────────────────────────────────────────────────────────────
-  const blocked = await isBlocked(senderId, resolvedRecipientId);
-  if (blocked) {
-    return {
-      success: false,
-      error: 'You cannot send messages to this user',
-    };
+  // ── 1. Block check ─────────────────────────────────────────────────────────
+  if (await isBlocked(senderId, counterpartId)) {
+    return { success: false, error: 'You cannot send messages to this user' };
   }
 
-  // ── 2. Payload size guard ─────────────────────────────────────────────────────
+  // ── 2. Payload size guard ──────────────────────────────────────────────────
   if (typeof body !== 'string' || body.trim().length === 0) {
     return { success: false, error: 'Message body is required' };
   }
@@ -359,14 +588,14 @@ export async function sendMessage(
     };
   }
 
-  // ── 2b. Per-user rate limit ───────────────────────────────────────────────────
+  // ── 2b. Per-user rate limit ────────────────────────────────────────────────
   const userRate = await checkUserRateLimit(senderId);
   if (!userRate.allowed) {
     return { success: false, error: userRate.reason ?? 'Rate limit exceeded' };
   }
 
-  // ── 2c. Daily limit ───────────────────────────────────────────────────────────
-  const { allowed, current } = await checkDailyLimit(propertyId, senderId, resolvedRecipientId);
+  // ── 2c. Daily limit ────────────────────────────────────────────────────────
+  const { allowed, current } = await checkDailyLimit(propertyId, senderId, counterpartId);
   if (!allowed) {
     return {
       success: false,
@@ -374,17 +603,14 @@ export async function sendMessage(
     };
   }
 
-  // ── 3. Link safety ────────────────────────────────────────────────────────────
+  // ── 3. Link safety ─────────────────────────────────────────────────────────
   const linkCheck = checkAndSanitizeLinks(body);
 
   if (linkCheck.hasUnsafe) {
-    return {
-      success: false,
-      error: 'Your message contains unsafe links and cannot be sent.',
-    };
+    return { success: false, error: 'Your message contains unsafe links and cannot be sent.' };
   }
 
-  // ── 4. Sanitise body ──────────────────────────────────────────────────────────
+  // ── 4. Sanitise body ───────────────────────────────────────────────────────
   const cleanBody = sanitizeResponse(linkCheck.sanitizedText, MAX_BODY_LENGTH);
   if (!cleanBody) {
     return { success: false, error: 'Message body is required' };
@@ -396,13 +622,13 @@ export async function sendMessage(
     };
   }
 
-  // ── 5. Persist ────────────────────────────────────────────────────────────────
+  // ── 5. Persist ────────────────────────────────────────────────────────────
   const { data, error } = await supabase
     .from('messages')
     .insert({
       property_id: propertyId,
       sender_id: senderId,
-      recipient_id: resolvedRecipientId,
+      recipient_id: counterpartId,
       body: cleanBody,
     })
     .select()
@@ -412,12 +638,12 @@ export async function sendMessage(
 
   const message = data as Message;
 
-  // ── 6. Increment daily counter ────────────────────────────────────────────────
-  await incrementDailyCount(propertyId, senderId, resolvedRecipientId).catch((err) =>
+  // ── 6. Increment daily counter ────────────────────────────────────────────
+  await incrementDailyCount(propertyId, senderId, counterpartId).catch((err) =>
     console.error('[sendMessage] Failed to increment daily count:', err),
   );
 
-  // ── 7. Auto-flag shortener links for moderation review ────────────────────────
+  // ── 7. Auto-flag shortener links for moderation review ────────────────────
   if (linkCheck.hasShortener) {
     createAbuseReport(
       senderId,
@@ -434,29 +660,39 @@ export async function sendMessage(
     );
   }
 
-  // ── 8. Notify recipient ───────────────────────────────────────────────────────
+  // ── 8. Notify recipient (delivery never marks the message read) ────────────
   try {
-    const send = await shouldSendInApp(resolvedRecipientId, 'message_received');
+    const send = await shouldSendInApp(counterpartId, 'message_received');
     if (send) {
-      await createNotification(resolvedRecipientId, 'message_received', {
-        messageId: message.id,
-        propertyId,
-        senderId,
-      });
+      const eventId = messageNotificationEventId(message.id);
+      await createNotification(
+        counterpartId,
+        'message_received',
+        {
+          messageId: message.id,
+          threadId: propertyId,
+          propertyId,
+          senderId,
+        },
+        {
+          eventId,
+          deepLink: `/dashboard/messages?threadId=${propertyId}`,
+        },
+      );
     }
   } catch (err) {
-    console.error(`[sendMessage] Failed to notify recipient ${resolvedRecipientId}:`, err);
+    console.error(`[sendMessage] Failed to notify recipient ${counterpartId}:`, err);
   }
 
-  return { success: true, data: message };
+  return { success: true, data: { ...message, read: false } };
 }
 
+// ─── Public API: read paths ───────────────────────────────────────────────────
+
 /**
- * List the conversation for a booking. The booking is resolved from trusted
- * storage and the caller must be an eligible participant; any caller-supplied
- * counterpart identifier is ignored. Completed bookings remain readable for
- * history/dispute purposes; cancelled/rejected bookings and deleted accounts
- * are denied with a non-enumerating error.
+ * List the conversation between the caller and a counterpart inside a property
+ * thread. Both parties must be eligible participants; deleted accounts and
+ * non-participants receive the same non-enumerating error.
  *
  * Read access is deliberately NOT gated on suspension status: suspended users
  * (and moderators reviewing a dispute) must still be able to read existing
@@ -464,42 +700,172 @@ export async function sendMessage(
  */
 export async function getConversation(
   userId: string,
-  bookingId: string,
-  _otherUserId?: string,
+  otherUserId: string,
+  propertyId: string,
 ): Promise<ServiceResponse<Message[]>> {
-  const resolved = await resolveBookingForParticipant(bookingId, userId);
-  if (!resolved) {
-    return { success: false, error: ACCESS_DENIED_ERROR };
+  const resolved = await resolveThread(propertyId, userId, otherUserId, {
+    requireExisting: true,
+  });
+  if ('error' in resolved) {
+    return { success: false, error: resolved.error };
   }
 
-  const { booking, counterpartId } = resolved;
+  // Always query against the resolved counterpart. A caller-supplied
+  // `otherUserId` is only honoured for the property owner (and only when that
+  // user already participates); for everyone else the counterpart is fixed to
+  // the owner, so a request body or query parameter can never widen the set of
+  // messages the authenticated actor is shown.
+  const { counterpartId } = resolved;
 
   const { data, error } = await supabase
     .from('messages')
     .select('*')
-    .eq('property_id', booking.property_id)
+    .eq('property_id', propertyId)
     .or(
       `and(sender_id.eq.${userId},recipient_id.eq.${counterpartId}),and(sender_id.eq.${counterpartId},recipient_id.eq.${userId})`,
     )
     .order('created_at', { ascending: true });
 
   if (error) return { success: false, error: ACCESS_DENIED_ERROR };
-  return { success: true, data: (data ?? []) as Message[] };
+
+  const rows = (data ?? []) as Message[];
+  return { success: true, data: withReadProjection(rows, userId) };
 }
 
 /**
- * Mark a message read. The message's booking is resolved from trusted storage
- * and only an eligible participant who is the message recipient may mark it
- * read. Non-participants and non-recipients receive the same non-enumerating
- * error so message existence is never disclosed.
+ * List every message in a property thread for an eligible participant.
+ * The thread id alone is not authorization: the caller must be the property
+ * owner or a sender/recipient of a message in the thread.
+ */
+export async function getThread(
+  userId: string,
+  threadId: string,
+): Promise<ServiceResponse<Message[]>> {
+  const resolved = await resolveThread(threadId, userId, null, { requireExisting: true });
+  if ('error' in resolved) {
+    return { success: false, error: resolved.error };
+  }
+
+  const { data, error } = await supabase
+    .from('messages')
+    .select('*')
+    .eq('property_id', threadId)
+    .or(`sender_id.eq.${userId},recipient_id.eq.${userId}`)
+    .order('created_at', { ascending: true });
+
+  if (error) return { success: false, error: ACCESS_DENIED_ERROR };
+
+  const rows = (data ?? []) as Message[];
+  return { success: true, data: withReadProjection(rows, userId) };
+}
+
+/**
+ * Thread summaries for the caller's inbox: last message, counterpart, and the
+ * durable unread count per thread. Unread values are computed from message
+ * rows (never from notification delivery state), so every surface converges
+ * to the same numbers after refreshes and retries.
+ */
+export async function getThreadSummaries(userId: string): Promise<ServiceResponse<ThreadSummary[]>> {
+  if (!userId) return { success: false, error: 'user_id is required' };
+
+  const { data, error } = await supabase
+    .from('messages')
+    .select('id, property_id, sender_id, recipient_id, created_at, read_at')
+    .or(`sender_id.eq.${userId},recipient_id.eq.${userId}`)
+    .order('created_at', { ascending: false })
+    .limit(500);
+
+  if (error) return { success: false, error: error.message };
+
+  const summaries = new Map<string, ThreadSummary>();
+
+  for (const row of (data ?? []) as Array<{
+    id: string;
+    property_id: string;
+    sender_id: string;
+    recipient_id: string;
+    created_at: string;
+    read_at: string | null;
+  }>) {
+    const counterpartId = row.sender_id === userId ? row.recipient_id : row.sender_id;
+    const existing = summaries.get(row.property_id);
+
+    if (!existing) {
+      summaries.set(row.property_id, {
+        threadId: row.property_id,
+        propertyId: row.property_id,
+        counterpartId,
+        lastMessageId: row.id,
+        lastMessageAt: row.created_at,
+        unread: row.recipient_id === userId && row.read_at === null ? 1 : 0,
+      });
+      continue;
+    }
+
+    // Rows arrive newest-first, so the first-seen row per thread is the latest.
+    if (row.recipient_id === userId && row.read_at === null) {
+      existing.unread += 1;
+    }
+  }
+
+  return { success: true, data: Array.from(summaries.values()) };
+}
+
+/**
+ * Durable unread message counts for a user: the total across all threads and a
+ * per-thread breakdown. This is the single source of truth that dashboards and
+ * notification surfaces must converge to.
+ */
+export async function getUnreadMessageCounts(userId: string): Promise<ServiceResponse<UnreadMessageCounts>> {
+  if (!userId || !userId.trim()) {
+    return { success: false, error: 'user_id is required' };
+  }
+
+  const { count, error } = await supabase
+    .from('messages')
+    .select('id', { count: 'exact', head: true })
+    .eq('recipient_id', userId)
+    .is('read_at', null);
+
+  if (error) return { success: false, error: error.message };
+
+  const { data: unreadRows, error: unreadError } = await supabase
+    .from('messages')
+    .select('property_id')
+    .eq('recipient_id', userId)
+    .is('read_at', null)
+    .limit(1_000);
+
+  if (unreadError) return { success: false, error: unreadError.message };
+
+  const threads: Record<string, number> = {};
+  for (const row of (unreadRows ?? []) as { property_id: string }[]) {
+    threads[row.property_id] = (threads[row.property_id] ?? 0) + 1;
+  }
+
+  return { success: true, data: { total: count ?? 0, threads } };
+}
+
+// ─── Public API: read markers ─────────────────────────────────────────────────
+
+/**
+ * Mark a single message read. Only the message's recipient may mark it read;
+ * everyone else gets the same non-enumerating error so message existence is
+ * never disclosed. The marker write is idempotent and advances the thread
+ * cursor, and it also clears the message notifications belonging to that
+ * thread only — never another thread's notifications.
  */
 export async function markMessageRead(
   messageId: string,
   userId: string,
 ): Promise<ServiceResponse<Message>> {
+  if (!messageId || !userId) {
+    return { success: false, error: ACCESS_DENIED_ERROR };
+  }
+
   const { data: existing, error: fetchError } = await supabase
     .from('messages')
-    .select('id, property_id, sender_id, recipient_id, booking_id')
+    .select('id, property_id, sender_id, recipient_id, read_at, created_at, event_id')
     .eq('id', messageId)
     .maybeSingle();
 
@@ -507,38 +873,208 @@ export async function markMessageRead(
     return { success: false, error: ACCESS_DENIED_ERROR };
   }
 
-  const messageRow = existing as {
+  const message = existing as {
     id: string;
     property_id: string;
     sender_id: string;
     recipient_id: string;
-    booking_id?: string | null;
+    read_at: string | null;
+    created_at: string;
+    event_id: string | null;
   };
 
-  if (messageRow.recipient_id !== userId) {
+  if (message.recipient_id !== userId) {
     return { success: false, error: ACCESS_DENIED_ERROR };
   }
 
-  // Verify the caller is still an eligible participant of the booking.
-  if (messageRow.booking_id) {
-    const resolved = await resolveBookingForParticipant(messageRow.booking_id, userId);
-    if (!resolved) {
+  // Verify the caller is still an eligible participant of the thread.
+  const resolved = await resolveThread(message.property_id, userId, null, {
+    requireExisting: true,
+  });
+  if ('error' in resolved) {
+    return { success: false, error: resolved.error };
+  }
+
+  await applyReadState(userId, message.property_id, [
+    {
+      id: message.id,
+      created_at: message.created_at,
+      event_id: message.event_id,
+    },
+  ]);
+
+  // Clear only this thread's message notifications (scoped by threadId in the
+  // notification payload). Delivery of a notification is never itself a read.
+  await markMessageThreadAsRead(userId, message.property_id).catch((err) =>
+    console.error('[markMessageRead] Failed to sync thread notifications:', err),
+  );
+
+  const readAtIso = new Date().toISOString();
+  return {
+    success: true,
+    data: { ...message, read_at: message.read_at ?? readAtIso, read: true } as Message,
+  };
+}
+
+/**
+ * Mark every currently-unread message addressed to the caller in one thread as
+ * read, idempotently. Messages that race in after the thread snapshot was
+ * fetched remain unread, and no other thread's state is touched.
+ */
+export async function markThreadRead(
+  userId: string,
+  threadId: string,
+): Promise<ServiceResponse<{ marked: number }>> {
+  const resolved = await resolveThread(threadId, userId, null, { requireExisting: true });
+  if ('error' in resolved) {
+    return { success: false, error: resolved.error };
+  }
+
+  // Snapshot the unread messages addressed to the caller in this thread.
+  const { data, error } = await supabase
+    .from('messages')
+    .select('id, created_at, event_id')
+    .eq('property_id', threadId)
+    .eq('recipient_id', userId)
+    .is('read_at', null)
+    .order('created_at', { ascending: true })
+    .limit(1_000);
+
+  if (error) return { success: false, error: ACCESS_DENIED_ERROR };
+
+  const unread = (data ?? []) as Array<{
+    id: string;
+    created_at: string;
+    event_id: string | null;
+  }>;
+
+  const marked = await applyReadState(
+    userId,
+    threadId,
+    unread.map((m) => ({ id: m.id, created_at: m.created_at, event_id: m.event_id })),
+  );
+
+  await markMessageThreadAsRead(userId, threadId).catch((err) =>
+    console.error('[markThreadRead] Failed to sync thread notifications:', err),
+  );
+
+  return { success: true, data: { marked } };
+}
+
+// ─── Public API: attachments ──────────────────────────────────────────────────
+
+/**
+ * Record attachment metadata for a thread. Only durable metadata is stored
+ * here; the bytes are uploaded out-of-band to object storage and referenced by
+ * `storage_path`. Participant checks run against the thread, so an attachment
+ * can never be attached to a thread the caller cannot read.
+ */
+export async function attachThreadFile(
+  userId: string,
+  threadId: string,
+  input: {
+    messageId?: string | null;
+    fileName: string;
+    contentType: string;
+    sizeBytes: number;
+    storagePath: string;
+  },
+): Promise<ServiceResponse<MessageAttachment>> {
+  const resolved = await resolveThread(threadId, userId, null, { requireExisting: true });
+  if ('error' in resolved) {
+    return { success: false, error: resolved.error };
+  }
+
+  if (!input || typeof input.fileName !== 'string' || input.fileName.trim().length === 0) {
+    return { success: false, error: 'fileName is required' };
+  }
+  if (input.fileName.length > 255) {
+    return { success: false, error: 'fileName is too long' };
+  }
+  if (!ATTACHMENT_CONTENT_TYPES.has(input.contentType)) {
+    return { success: false, error: 'Unsupported attachment content type' };
+  }
+  if (!Number.isFinite(input.sizeBytes) || input.sizeBytes <= 0 || input.sizeBytes > ATTACHMENT_MAX_BYTES) {
+    return { success: false, error: 'Attachment size is invalid or exceeds the limit' };
+  }
+  if (typeof input.storagePath !== 'string' || input.storagePath.trim().length === 0) {
+    return { success: false, error: 'storagePath is required' };
+  }
+
+  // When the attachment is bound to a message, verify the caller participates
+  // in that message's thread (same thread, sender or recipient).
+  if (input.messageId) {
+    const { data: messageRow } = await supabase
+      .from('messages')
+      .select('id, property_id, sender_id, recipient_id')
+      .eq('id', input.messageId)
+      .maybeSingle();
+
+    const row = messageRow as
+      | { id: string; property_id: string; sender_id: string; recipient_id: string }
+      | null;
+
+    if (!row || row.property_id !== threadId) {
+      return { success: false, error: ACCESS_DENIED_ERROR };
+    }
+    if (row.sender_id !== userId && row.recipient_id !== userId) {
       return { success: false, error: ACCESS_DENIED_ERROR };
     }
   }
 
   const { data, error } = await supabase
-    .from('messages')
-    .update({ read_at: new Date().toISOString() })
-    .eq('id', messageId)
-    .eq('recipient_id', userId)
+    .from('message_attachments')
+    .insert({
+      property_id: threadId,
+      message_id: input.messageId ?? null,
+      uploader_id: userId,
+      file_name: input.fileName.trim(),
+      content_type: input.contentType,
+      size_bytes: Math.floor(input.sizeBytes),
+      storage_path: input.storagePath.trim(),
+    })
     .select()
+    .single();
+
+  if (error) return { success: false, error: error.message };
+  return { success: true, data: data as MessageAttachment };
+}
+
+/**
+ * Fetch attachment metadata plus a short-lived signed URL. Access is scoped to
+ * thread participants; unauthorized responses do not disclose whether the
+ * attachment exists.
+ */
+export async function getAttachment(
+  userId: string,
+  attachmentId: string,
+): Promise<ServiceResponse<MessageAttachment & { url: string | null }>> {
+  if (!attachmentId) return { success: false, error: ACCESS_DENIED_ERROR };
+
+  const { data, error } = await supabase
+    .from('message_attachments')
+    .select('*')
+    .eq('id', attachmentId)
     .maybeSingle();
 
   if (error || !data) return { success: false, error: ACCESS_DENIED_ERROR };
 
-  return { success: true, data: data as Message };
+  const attachment = data as MessageAttachment;
+
+  const resolved = await resolveThread(attachment.property_id, userId, null, {
+    requireExisting: true,
+  });
+  if ('error' in resolved) {
+    return { success: false, error: resolved.error };
+  }
+
+  return {
+    success: true,
+    data: { ...attachment, url: generateSignedUrl(attachment.storage_path) },
+  };
 }
+
+// ─── Public API: abuse reports ─────────────────────────────────────────────────
 
 /**
  * Report a message for abuse. Only a participant in the message (sender or
@@ -546,9 +1082,9 @@ export async function markMessageRead(
  * `message_report_evidence` so reviewers can inspect it even if the original
  * message is later deleted or the reporter's account is removed.
  *
- * Deleted users are handled gracefully: if the message no longer exists (or
- * the reporter is not a participant), a generic not-found error is returned so
- * existence is never leaked.
+ * Idempotency: an open report by the same reporter for the same message is
+ * returned as `Already reported`, and a rolling hourly cap throttles report
+ * floods without blocking legitimate escalation.
  */
 export async function reportMessage(
   reporterId: string,
@@ -584,9 +1120,33 @@ export async function reportMessage(
     return { success: false, error: 'Message not found' };
   }
 
-  const cleanDetails = details
-    ? sanitizeResponse(details, 1_000)
-    : null;
+  // Duplicate open reports are rejected idempotently.
+  const { data: existingReport } = await supabase
+    .from('abuse_reports')
+    .select('id')
+    .eq('reporter_id', reporterId)
+    .eq('target_type', 'message')
+    .eq('target_id', messageId)
+    .in('status', ['open', 'under_review'])
+    .maybeSingle();
+
+  if (existingReport) {
+    return { success: false, error: 'Already reported' };
+  }
+
+  // Rolling hourly report cap.
+  const since = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const { count: recentCount } = await supabase
+    .from('abuse_reports')
+    .select('id', { count: 'exact', head: true })
+    .eq('reporter_id', reporterId)
+    .gte('created_at', since);
+
+  if ((recentCount ?? 0) >= REPORT_HOURLY_LIMIT) {
+    return { success: false, error: 'Rate limit exceeded' };
+  }
+
+  const cleanDetails = details ? sanitizeResponse(details, 1_000) : null;
 
   // Create the abuse report row (target_type = 'message').
   const { data: report, error: reportError } = await supabase
@@ -596,7 +1156,7 @@ export async function reportMessage(
       target_type: 'message',
       target_id: messageId,
       reason,
-      details: cleanDetails,
+      detail: cleanDetails,
       status: 'open',
     })
     .select('id')
@@ -609,30 +1169,26 @@ export async function reportMessage(
   const reportId = (report as { id: string }).id;
 
   // Snapshot the message into evidence storage, separate from normal access.
-  const { error: evidenceError } = await supabase
-    .from('message_report_evidence')
-    .insert({
-      report_id: reportId,
-      message_id: msg.id,
-      property_id: msg.property_id,
-      sender_id: msg.sender_id,
-      recipient_id: msg.recipient_id,
-      body: msg.body,
-      message_created_at: msg.created_at,
-      captured_at: new Date().toISOString(),
-    });
+  const nowIso = new Date().toISOString();
+  const { error: evidenceError } = await supabase.from('message_report_evidence').insert({
+    report_id: reportId,
+    message_id: msg.id,
+    property_id: msg.property_id,
+    sender_id: msg.sender_id,
+    recipient_id: msg.recipient_id,
+    body: msg.body,
+    message_created_at: msg.created_at,
+    captured_at: nowIso,
+  });
 
   if (evidenceError) {
     console.error('[reportMessage] Failed to store evidence:', evidenceError.message);
   }
 
   // Audit the report action.
-  await writeAuditLog({
-    actor_id: reporterId,
-    action: 'message.report.create',
-    target_type: 'message',
-    target_id: messageId,
-    metadata: { report_id: reportId, reason },
+  await recordAuditLog(reporterId, 'message.report.create', 'message', messageId, {
+    report_id: reportId,
+    reason,
   }).catch((err) => console.error('[reportMessage] Audit log failed:', err));
 
   // Notify moderators (best-effort; failures must not block the report).
@@ -643,7 +1199,7 @@ export async function reportMessage(
       .in('role', Array.from(REVIEWER_ROLES));
 
     for (const mod of (moderators ?? []) as { id: string }[]) {
-      await createNotification(mod.id, 'abuse_report_created', {
+      await createNotification(mod.id, 'report_created', {
         reportId,
         targetType: 'message',
         targetId: messageId,
@@ -663,19 +1219,12 @@ export async function reportMessage(
  * recorded in the audit log. Non-reviewers receive a generic not-found error.
  */
 export async function getReportedMessageEvidence(
-  reportId: string,
   reviewerId: string,
+  reportId: string,
 ): Promise<ServiceResponse<MessageReportEvidence>> {
-  const { data: reviewer, error: reviewerError } = await supabase
-    .from('users')
-    .select('id, role')
-    .eq('id', reviewerId)
-    .maybeSingle();
-
-  if (reviewerError) return { success: false, error: reviewerError.message };
-
-  const role = (reviewer as { role?: string } | null)?.role;
-  if (!reviewer || !role || !REVIEWER_ROLES.has(role)) {
+  const { getUserRole } = await import('./userModeration.service.js');
+  const role = await getUserRole(reviewerId);
+  if (!role || !REVIEWER_ROLES.has(role)) {
     return { success: false, error: 'Report not found' };
   }
 
@@ -689,13 +1238,13 @@ export async function getReportedMessageEvidence(
   if (!evidence) return { success: false, error: 'Report not found' };
 
   // Audit every reviewer access to reported evidence.
-  await writeAuditLog({
-    actor_id: reviewerId,
-    action: 'message.report.evidence.view',
-    target_type: 'message_report',
-    target_id: reportId,
-    metadata: { message_id: (evidence as MessageReportEvidence).message_id },
-  }).catch((err) => console.error('[getReportedMessageEvidence] Audit log failed:', err));
+  await recordAuditLog(
+    reviewerId,
+    'message.report.evidence.view',
+    'message_report',
+    reportId,
+    { message_id: (evidence as MessageReportEvidence).message_id },
+  ).catch((err) => console.error('[getReportedMessageEvidence] Audit log failed:', err));
 
   return { success: true, data: evidence as MessageReportEvidence };
 }

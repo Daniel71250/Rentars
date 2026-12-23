@@ -26,13 +26,12 @@ import {
 import {
   getRefundStatusForBooking,
   getRefundableBalance,
-  requestRefund,
+  requestRefund as requestRefundService,
 } from '@/services/refund.service.js';
 import {
   getReceiptEligibility,
   getReceiptSnapshot,
   createReceiptDownloadUrl,
-  RECEIPT_URL_TTL_SECONDS,
 } from '@/services/receipt.service.js';
 import {
   submitTransaction,
@@ -51,6 +50,11 @@ import {
   type SupportedCurrency,
 } from '@/utils/payment.utils.js';
 import { supabase } from '@/config/supabase.js';
+import {
+  sendApiError,
+  sendValidationError,
+  type ApiErrorDetail,
+} from '@/utils/api-error.js';
 
 // ─── Correlation context (#993) ────────────────────────────────────────────────
 
@@ -83,23 +87,39 @@ function applyCorrelationHeaders(res: Response, ctx: CorrelationContext): void {
   if (ctx.operationId) res.setHeader('X-Operation-Id', ctx.operationId);
 }
 
-/** Builds an error body that always carries the correlation context. */
-function correlatedError(
+/**
+ * Sends a standardized API error envelope (#1186) carrying the correlation
+ * context. Internal/provider details are never forwarded to the client.
+ */
+function sendCorrelatedError(
+  res: Response,
   ctx: CorrelationContext,
+  status: number,
   code: string,
   message: string,
-  extra?: Record<string, unknown>,
-): Record<string, unknown> {
-  return {
-    error: {
-      code,
-      message,
-      correlationId: ctx.correlationId,
-      bookingId: ctx.bookingId,
-      operationId: ctx.operationId,
-      ...extra,
+  options?: { details?: ApiErrorDetail[]; retryAfterSeconds?: number; extra?: Record<string, unknown> },
+): void {
+  sendApiError(res, status, code, message, {
+    requestId: ctx.correlationId,
+    details: options?.details,
+    retryAfterSeconds: options?.retryAfterSeconds,
+    extra: {
+      ...(ctx.bookingId ? { bookingId: ctx.bookingId } : {}),
+      ...(ctx.operationId ? { operationId: ctx.operationId } : {}),
+      ...(options?.extra ?? {}),
     },
-  };
+  });
+}
+
+/** Flattens zod field errors into the shared validation detail shape. */
+function toValidationDetails(fieldErrors: Record<string, string[] | undefined>): ApiErrorDetail[] {
+  const details: ApiErrorDetail[] = [];
+  for (const [field, messages] of Object.entries(fieldErrors)) {
+    for (const message of messages ?? []) {
+      details.push({ field, message });
+    }
+  }
+  return details;
 }
 
 // ─── Correlation & redaction helpers ───────────────────────────────────────────
@@ -171,13 +191,19 @@ const quoteQuerySchema = z.object({
 export async function getPaymentQuote(req: AuthRequest, res: Response): Promise<void> {
   const tenantId = req.userId;
   if (!tenantId) {
-    res.status(401).json({ error: 'Unauthorized' });
+    const ctx = resolveCorrelation(req);
+    applyCorrelationHeaders(res, ctx);
+    sendCorrelatedError(res, ctx, 401, 'UNAUTHORIZED', 'Authentication is required.');
     return;
   }
 
   const parsed = quoteQuerySchema.safeParse(req.query);
   if (!parsed.success) {
-    res.status(400).json({ error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors } });
+    const ctx = resolveCorrelation(req);
+    applyCorrelationHeaders(res, ctx);
+    sendValidationError(res, toValidationDetails(parsed.error.flatten().fieldErrors), {
+      requestId: ctx.correlationId,
+    });
     return;
   }
 
@@ -199,7 +225,7 @@ export async function getPaymentQuote(req: AuthRequest, res: Response): Promise<
     .single();
 
   if (error || !booking) {
-    res.status(404).json({ error: 'Booking not found' });
+    sendCorrelatedError(res, ctx, 404, 'BOOKING_NOT_FOUND', 'Booking not found.');
     return;
   }
 
@@ -212,12 +238,12 @@ export async function getPaymentQuote(req: AuthRequest, res: Response): Promise<
 
   // Verify the caller owns this booking
   if (bookingRow.tenant_id !== tenantId) {
-    res.status(403).json({ error: 'Forbidden: only the booking tenant can request a quote' });
+    sendCorrelatedError(res, ctx, 403, 'FORBIDDEN', 'Only the booking tenant can request a quote.');
     return;
   }
 
   if (bookingRow.status.toLowerCase() !== 'pending') {
-    res.status(409).json({ error: 'Only pending bookings can be paid' });
+    sendCorrelatedError(res, ctx, 409, 'BOOKING_NOT_PAYABLE', 'Only pending bookings can be paid.');
     return;
   }
 
@@ -225,9 +251,8 @@ export async function getPaymentQuote(req: AuthRequest, res: Response): Promise<
   try {
     amountStroops = usdcToStroops(String(bookingRow.total_price));
   } catch (err) {
-    res.status(422).json({
-      error: err instanceof Error ? err.message : 'Booking amount has unsupported precision',
-    });
+    logPaymentError(ctx.correlationId, 'Booking amount has unsupported precision', err);
+    sendCorrelatedError(res, ctx, 422, 'BOOKING_AMOUNT_INVALID', 'Booking amount has unsupported precision.');
     return;
   }
   const currency: SupportedCurrency = 'USDC';
@@ -339,7 +364,11 @@ function validateNetworkAgreement(
 export async function submitPayment(req: AuthRequest, res: Response): Promise<void> {
   const parsed = submitSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors } });
+    const validationCtx = resolveCorrelation(req);
+    applyCorrelationHeaders(res, validationCtx);
+    sendValidationError(res, toValidationDetails(parsed.error.flatten().fieldErrors), {
+      requestId: validationCtx.correlationId,
+    });
     return;
   }
 
@@ -370,12 +399,9 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
   // Reject before any state is created so the user is told explicitly.
   const networkCheck = validateNetworkAgreement(network, networkPassphrase);
   if (!networkCheck.ok) {
-    res.status(422).json(
-      correlatedError(ctx, 'NETWORK_MISMATCH', networkCheck.message, {
-        walletNetwork: network,
-        backendNetwork: getActiveNetwork(),
-      }),
-    );
+    sendCorrelatedError(res, ctx, 422, 'NETWORK_MISMATCH', networkCheck.message, {
+      extra: { walletNetwork: network, backendNetwork: getActiveNetwork() },
+    });
     return;
   }
 
@@ -384,11 +410,16 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
   // imply funds are held or encourage duplicate attempts during an outage.
   const provider = await getProviderAvailability();
   if (!provider.available) {
-    res.status(503).json(
-      correlatedError(ctx, 'PAYMENT_CIRCUIT_OPEN', provider.message ?? 'Payment provider is temporarily unavailable.', {
-        provider,
+    sendCorrelatedError(
+      res,
+      ctx,
+      503,
+      'PAYMENT_CIRCUIT_OPEN',
+      'Payment provider is temporarily unavailable. Please try again later.',
+      {
         retryAfterSeconds: provider.retryAfterSeconds,
-      }),
+        extra: { provider: { available: false, state: 'unavailable' } },
+      },
     );
     return;
   }
@@ -396,11 +427,8 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
   // ── 1. Validate amount and currency (#768) ──────────────────────────────────
   const errors = validatePaymentAmount(amountStroops, currency);
   if (errors.length > 0) {
-    res.status(422).json({
-      error: {
-        code: 'AMOUNT_VALIDATION_FAILED',
-        details: errors.map((e) => ({ field: e.field, message: e.message })),
-      },
+    sendCorrelatedError(res, ctx, 422, 'AMOUNT_VALIDATION_FAILED', 'Payment amount validation failed.', {
+      details: errors.map((e) => ({ field: e.field, message: e.message })),
     });
     return;
   }
@@ -412,12 +440,13 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
   // This prevents the client from substituting a lower amount.
   const quoteValid = verifyQuote(quoteHash, bookingId, stroops, supportedCurrency, expiresAt);
   if (!quoteValid) {
-    res.status(422).json({
-      error: {
-        code: 'QUOTE_VERIFICATION_FAILED',
-        message: 'The quote hash is invalid, expired, or does not match the submitted amount. Request a new quote.',
-      },
-    });
+    sendCorrelatedError(
+      res,
+      ctx,
+      422,
+      'QUOTE_VERIFICATION_FAILED',
+      'The quote hash is invalid, expired, or does not match the submitted amount. Request a new quote.',
+    );
     return;
   }
 
@@ -428,17 +457,17 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
     .single();
 
   if (bookingError || !booking) {
-    res.status(404).json({ error: { code: 'BOOKING_NOT_FOUND', message: 'Booking not found' } });
+    sendCorrelatedError(res, ctx, 404, 'BOOKING_NOT_FOUND', 'Booking not found.');
     return;
   }
 
   if (booking.tenant_id !== tenantId) {
-    res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Only the booking tenant can pay' } });
+    sendCorrelatedError(res, ctx, 403, 'FORBIDDEN', 'Only the booking tenant can pay.');
     return;
   }
 
   if (String(booking.status).toLowerCase() !== 'pending') {
-    res.status(409).json({ error: { code: 'BOOKING_NOT_PAYABLE', message: 'Only pending bookings can be paid' } });
+    sendCorrelatedError(res, ctx, 409, 'BOOKING_NOT_PAYABLE', 'Only pending bookings can be paid.');
     return;
   }
 
@@ -446,34 +475,33 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
   try {
     bookingAmountStroops = usdcToStroops(String(booking.total_price));
   } catch (err) {
-    res.status(422).json({
-      error: {
-        code: 'BOOKING_AMOUNT_INVALID',
-        message: err instanceof Error ? err.message : 'Booking amount has unsupported precision',
-      },
-    });
+    logPaymentError(ctx.correlationId, 'Booking amount has unsupported precision', err);
+    sendCorrelatedError(res, ctx, 422, 'BOOKING_AMOUNT_INVALID', 'Booking amount has unsupported precision.');
     return;
   }
 
   if (stroops !== bookingAmountStroops) {
-    res.status(422).json({
-      error: {
-        code: 'BOOKING_AMOUNT_MISMATCH',
-        message: 'The quote does not match the persisted booking total. Request a new quote.',
-      },
-    });
+    sendCorrelatedError(
+      res,
+      ctx,
+      422,
+      'BOOKING_AMOUNT_MISMATCH',
+      'The quote does not match the persisted booking total. Request a new quote.',
+    );
     return;
   }
 
   try {
     validateSignedPaymentTransaction(signedXdr, stroops);
   } catch (err) {
-    res.status(422).json({
-      error: {
-        code: 'SIGNED_TRANSACTION_MISMATCH',
-        message: err instanceof Error ? err.message : 'Signed transaction does not match the payment quote',
-      },
-    });
+    logPaymentError(ctx.correlationId, 'Signed transaction does not match the payment quote', err);
+    sendCorrelatedError(
+      res,
+      ctx,
+      422,
+      'SIGNED_TRANSACTION_MISMATCH',
+      'Signed transaction does not match the payment quote.',
+    );
     return;
   }
 
@@ -503,12 +531,13 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
   } catch (err) {
     await updatePaymentStatus(payment.id, null, 'failed', { correlationId });
     await recordFailure('stellar_horizon');
-    res.status(502).json(
-      correlatedError(
-        ctx,
-        'TX_SUBMIT_FAILED',
-        err instanceof Error ? err.message : 'Transaction submission failed',
-      ),
+    logPaymentError(ctx.correlationId, 'Transaction submission failed', err);
+    sendCorrelatedError(
+      res,
+      ctx,
+      502,
+      'TX_SUBMIT_FAILED',
+      'Transaction submission failed. Please retry or contact support with the request ID.',
     );
     return;
   }
@@ -559,7 +588,9 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
 export async function getStatus(req: AuthRequest, res: Response): Promise<void> {
   const id = req.params.id;
   if (typeof id !== 'string' || !id.trim()) {
-    res.status(400).json({ error: { code: 'INVALID_PAYMENT_ID', message: 'Payment ID is required' } });
+    const ctx = resolveCorrelation(req);
+    applyCorrelationHeaders(res, ctx);
+    sendCorrelatedError(res, ctx, 400, 'INVALID_PAYMENT_ID', 'Payment ID is required.');
     return;
   }
   const payment = await getPaymentStatus(id);
@@ -567,7 +598,7 @@ export async function getStatus(req: AuthRequest, res: Response): Promise<void> 
   if (!payment) {
     const ctx = resolveCorrelation(req);
     applyCorrelationHeaders(res, ctx);
-    res.status(404).json(correlatedError(ctx, 'NOT_FOUND', 'Payment not found'));
+    sendCorrelatedError(res, ctx, 404, 'NOT_FOUND', 'Payment not found.');
     return;
   }
 
@@ -576,7 +607,7 @@ export async function getStatus(req: AuthRequest, res: Response): Promise<void> 
 
   // Only the owning tenant or an admin may query
   if (payment.tenant_id !== req.userId && req.user?.role !== 'admin') {
-    res.status(403).json(correlatedError(ctx, 'FORBIDDEN', 'Access denied'));
+    sendCorrelatedError(res, ctx, 403, 'FORBIDDEN', 'Access denied.');
     return;
   }
 
@@ -661,15 +692,22 @@ export async function getStatus(req: AuthRequest, res: Response): Promise<void> 
 export async function getTimeline(req: AuthRequest, res: Response): Promise<void> {
   const bookingId = req.params.bookingId;
   if (typeof bookingId !== 'string' || !bookingId.trim()) {
-    res.status(400).json({ error: { code: 'INVALID_BOOKING_ID', message: 'Booking ID is required' } });
+    const ctx = resolveCorrelation(req);
+    applyCorrelationHeaders(res, ctx);
+    sendCorrelatedError(res, ctx, 400, 'INVALID_BOOKING_ID', 'Booking ID is required.');
     return;
   }
 
   const userId = req.userId;
   if (!userId) {
-    res.status(401).json({ error: 'Unauthorized' });
+    const ctx = resolveCorrelation(req, bookingId);
+    applyCorrelationHeaders(res, ctx);
+    sendCorrelatedError(res, ctx, 401, 'UNAUTHORIZED', 'Authentication is required.');
     return;
   }
+
+  const ctx = resolveCorrelation(req, bookingId);
+  applyCorrelationHeaders(res, ctx);
 
   const { data: booking, error } = await supabase
     .from('bookings')
@@ -678,7 +716,7 @@ export async function getTimeline(req: AuthRequest, res: Response): Promise<void
     .single();
 
   if (error || !booking) {
-    res.status(404).json({ error: { code: 'BOOKING_NOT_FOUND', message: 'Booking not found' } });
+    sendCorrelatedError(res, ctx, 404, 'BOOKING_NOT_FOUND', 'Booking not found.');
     return;
   }
 
@@ -689,7 +727,7 @@ export async function getTimeline(req: AuthRequest, res: Response): Promise<void
   const isHost = bookingRow.host_id === userId;
 
   if (!isAdmin && !isTenant && !isHost) {
-    res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Access denied' } });
+    sendCorrelatedError(res, ctx, 403, 'FORBIDDEN', 'Access denied.');
     return;
   }
 
@@ -754,13 +792,19 @@ const retrySchema = z.object({
 export async function retryPayment(req: AuthRequest, res: Response): Promise<void> {
   const id = req.params.id;
   if (typeof id !== 'string' || !id.trim()) {
-    res.status(400).json({ error: { code: 'INVALID_PAYMENT_ID', message: 'Payment ID is required' } });
+    const ctx = resolveCorrelation(req);
+    applyCorrelationHeaders(res, ctx);
+    sendCorrelatedError(res, ctx, 400, 'INVALID_PAYMENT_ID', 'Payment ID is required.');
     return;
   }
 
   const parsed = retrySchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors } });
+    const validationCtx = resolveCorrelation(req);
+    applyCorrelationHeaders(res, validationCtx);
+    sendValidationError(res, toValidationDetails(parsed.error.flatten().fieldErrors), {
+      requestId: validationCtx.correlationId,
+    });
     return;
   }
 
@@ -768,7 +812,7 @@ export async function retryPayment(req: AuthRequest, res: Response): Promise<voi
   if (!payment) {
     const ctx = resolveCorrelation(req);
     applyCorrelationHeaders(res, ctx);
-    res.status(404).json(correlatedError(ctx, 'NOT_FOUND', 'Payment not found'));
+    sendCorrelatedError(res, ctx, 404, 'NOT_FOUND', 'Payment not found.');
     return;
   }
 
@@ -778,7 +822,7 @@ export async function retryPayment(req: AuthRequest, res: Response): Promise<voi
   applyCorrelationHeaders(res, ctx);
 
   if (payment.tenant_id !== req.userId) {
-    res.status(403).json(correlatedError(ctx, 'FORBIDDEN', 'Access denied'));
+    sendCorrelatedError(res, ctx, 403, 'FORBIDDEN', 'Access denied.');
     return;
   }
 
@@ -789,13 +833,15 @@ export async function retryPayment(req: AuthRequest, res: Response): Promise<voi
   // ── Attempt limiter ────────────────────────────────────────────────────────
   const attemptResult = await checkAndIncrementAttempts(payment.booking_id, tenantId);
   if (!attemptResult.allowed) {
-    res.status(429).json({
-      error: {
-        code: 'PAYMENT_ATTEMPT_LIMIT_EXCEEDED',
-        message: 'Too many payment attempts. Please try again later.',
-        retryAfterSeconds: attemptResult.retryAfterSeconds ?? 3600,
-      },
-    });
+    const retryAfterSeconds = attemptResult.retryAfterSeconds ?? 3600;
+    sendCorrelatedError(
+      res,
+      ctx,
+      429,
+      'PAYMENT_ATTEMPT_LIMIT_EXCEEDED',
+      'Too many payment attempts. Please try again later.',
+      { retryAfterSeconds },
+    );
     return;
   }
 
@@ -804,25 +850,24 @@ export async function retryPayment(req: AuthRequest, res: Response): Promise<voi
     await checkCircuit('stellar_horizon');
   } catch (err) {
     if (err instanceof PaymentCircuitOpenError) {
-      res.status(503).json(
-        correlatedError(
-          ctx,
-          'PAYMENT_CIRCUIT_OPEN',
-          'Payment processing is temporarily unavailable. Please try again in a few minutes.',
-          {
-            retryAfterSeconds: Math.ceil(err.retryAfterMs / 1000),
-            provider: {
-              available: false,
-              state: 'unavailable',
-              retryAfterSeconds: Math.ceil(err.retryAfterMs / 1000),
-            },
+      const retryAfterSeconds = Math.ceil(err.retryAfterMs / 1000);
+      sendCorrelatedError(
+        res,
+        ctx,
+        503,
+        'PAYMENT_CIRCUIT_OPEN',
+        'Payment processing is temporarily unavailable. Please try again in a few minutes.',
+        {
+          retryAfterSeconds,
+          extra: {
+            provider: { available: false, state: 'unavailable', retryAfterSeconds },
             reconciliation: {
               required: true,
               state: 'deferred_provider_unavailable',
               message: 'Provider is unavailable. Do not retry until the payment state is reconciled.',
             },
           },
-        ),
+        },
       );
       return;
     }
@@ -833,14 +878,19 @@ export async function retryPayment(req: AuthRequest, res: Response): Promise<voi
   // If a txHash already exists the transaction may still be in flight or
   // awaiting reconciliation. Re-polling is safe; re-submitting is not.
   if (payment.stellar_tx_hash && parsed.data.signedXdr) {
-    res.status(409).json({
-      error: {
-        code: 'RETRY_NOT_SAFE',
-        message: 'A transaction has already been broadcast for this payment. It will be reconciled rather than re-submitted.',
-        retryGuidance: 'do_not_retry_until_reconciled',
-        txHash: payment.stellar_tx_hash,
+    sendCorrelatedError(
+      res,
+      ctx,
+      409,
+      'RETRY_NOT_SAFE',
+      'A transaction has already been broadcast for this payment. It will be reconciled rather than re-submitted.',
+      {
+        extra: {
+          retryGuidance: 'do_not_retry_until_reconciled',
+          txHash: payment.stellar_tx_hash,
+        },
       },
-    });
+    );
     return;
   }
 
@@ -866,8 +916,13 @@ export async function retryPayment(req: AuthRequest, res: Response): Promise<voi
       operationId: ctx.operationId,
     });
   } catch (err) {
-    res.status(422).json(
-      correlatedError(ctx, 'RETRY_FAILED', err instanceof Error ? err.message : 'Retry failed'),
+    logPaymentError(ctx.correlationId, 'Payment retry failed', err);
+    sendCorrelatedError(
+      res,
+      ctx,
+      422,
+      'RETRY_FAILED',
+      'Payment retry failed. Please try again or contact support with the request ID.',
     );
   }
 }
@@ -928,10 +983,20 @@ async function resolveBookingParticipant(
  * Visible to the booking tenant, the booking host, and admins.
  */
 export async function getRefundStatus(req: AuthRequest, res: Response): Promise<void> {
-  const bookingId = req.params.bookingId;
+  let bookingId = req.params.bookingId ?? req.params.id;
   if (typeof bookingId !== 'string' || !bookingId.trim()) {
-    res.status(400).json({ error: { code: 'INVALID_BOOKING_ID', message: 'Booking ID is required' } });
+    const ctx = resolveCorrelation(req);
+    applyCorrelationHeaders(res, ctx);
+    sendCorrelatedError(res, ctx, 400, 'INVALID_BOOKING_ID', 'Booking ID is required.');
     return;
+  }
+  if (req.params.id && !req.params.bookingId) {
+    const { data: payment } = await supabase
+      .from('payments')
+      .select('booking_id')
+      .eq('id', req.params.id)
+      .maybeSingle();
+    if (payment?.booking_id) bookingId = String(payment.booking_id);
   }
 
   const ctx = resolveCorrelation(req, bookingId);
@@ -939,7 +1004,7 @@ export async function getRefundStatus(req: AuthRequest, res: Response): Promise<
 
   const participant = await resolveBookingParticipant(req, bookingId);
   if (!participant.ok) {
-    res.status(participant.status).json(correlatedError(ctx, participant.code, participant.message));
+    sendCorrelatedError(res, ctx, participant.status, participant.code, participant.message);
     return;
   }
 
@@ -996,16 +1061,30 @@ const refundRequestSchema = z.object({
  * or the remaining refundable balance, so repeating the request cannot
  * over-refund.
  */
-export async function createRefundRequest(req: AuthRequest, res: Response): Promise<void> {
-  const bookingId = req.params.bookingId;
+export async function requestRefund(req: AuthRequest, res: Response): Promise<void> {
+  let bookingId = req.params.bookingId ?? req.params.id;
   if (typeof bookingId !== 'string' || !bookingId.trim()) {
-    res.status(400).json({ error: { code: 'INVALID_BOOKING_ID', message: 'Booking ID is required' } });
+    const ctx = resolveCorrelation(req);
+    applyCorrelationHeaders(res, ctx);
+    sendCorrelatedError(res, ctx, 400, 'INVALID_BOOKING_ID', 'Booking ID is required.');
     return;
+  }
+  if (req.params.id && !req.params.bookingId) {
+    const { data: payment } = await supabase
+      .from('payments')
+      .select('booking_id')
+      .eq('id', req.params.id)
+      .maybeSingle();
+    if (payment?.booking_id) bookingId = String(payment.booking_id);
   }
 
   const parsed = refundRequestSchema.safeParse(req.body ?? {});
   if (!parsed.success) {
-    res.status(400).json({ error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors } });
+    const validationCtx = resolveCorrelation(req, bookingId);
+    applyCorrelationHeaders(res, validationCtx);
+    sendValidationError(res, toValidationDetails(parsed.error.flatten().fieldErrors), {
+      requestId: validationCtx.correlationId,
+    });
     return;
   }
 
@@ -1014,17 +1093,17 @@ export async function createRefundRequest(req: AuthRequest, res: Response): Prom
 
   const participant = await resolveBookingParticipant(req, bookingId);
   if (!participant.ok) {
-    res.status(participant.status).json(correlatedError(ctx, participant.code, participant.message));
+    sendCorrelatedError(res, ctx, participant.status, participant.code, participant.message);
     return;
   }
 
   if (participant.role === 'host') {
-    res.status(403).json(correlatedError(ctx, 'FORBIDDEN', 'Only the booking tenant can request a refund'));
+    sendCorrelatedError(res, ctx, 403, 'FORBIDDEN', 'Only the booking tenant can request a refund.');
     return;
   }
 
   try {
-    const result = await requestRefund({
+    const result = await requestRefundService({
       bookingId,
       requestedBy: req.userId!,
       reason: parsed.data.reason,
@@ -1041,11 +1120,20 @@ export async function createRefundRequest(req: AuthRequest, res: Response): Prom
       correlationId: ctx.correlationId,
     });
   } catch (err) {
-    const code = (err as { code?: string }).code ?? 'REFUND_REQUEST_FAILED';
-    const status = code === 'REFUND_EXCEEDS_CAPTURED' || code === 'REFUND_EXCEEDS_REFUNDABLE' ? 409 : 422;
-    res.status(status).json(
-      correlatedError(ctx, code, err instanceof Error ? err.message : 'Refund request failed'),
-    );
+    logPaymentError(ctx.correlationId, 'Refund request failed', err);
+    const rawCode = (err as { code?: string }).code;
+    const code =
+      rawCode === 'REFUND_EXCEEDS_CAPTURED' || rawCode === 'REFUND_EXCEEDS_REFUNDABLE'
+        ? rawCode
+        : 'REFUND_REQUEST_FAILED';
+    const status = code === 'REFUND_REQUEST_FAILED' ? 422 : 409;
+    const message =
+      code === 'REFUND_EXCEEDS_CAPTURED'
+        ? 'Refund amount exceeds captured funds.'
+        : code === 'REFUND_EXCEEDS_REFUNDABLE'
+          ? 'Refund amount exceeds the remaining refundable balance.'
+          : 'Refund request failed. Please try again or contact support with the request ID.';
+    sendCorrelatedError(res, ctx, status, code, message);
   }
 }
 
@@ -1060,7 +1148,7 @@ export async function createRefundRequest(req: AuthRequest, res: Response): Prom
  * payment completion and is generated from verified ledger records.
  */
 export async function getReceipt(req: AuthRequest, res: Response): Promise<void> {
-  const bookingId = req.params.bookingId;
+  const bookingId = req.params.bookingId ?? req.params.id;
   if (typeof bookingId !== 'string' || !bookingId.trim()) {
     res.status(400).json({ error: { code: 'INVALID_BOOKING_ID', message: 'Booking ID is required' } });
     return;
@@ -1107,9 +1195,48 @@ export async function getReceipt(req: AuthRequest, res: Response): Promise<void>
     paymentStatus: snapshot.payment_status,
     issuedAt: snapshot.issued_at,
     downloadUrl,
-    expiresInSeconds: RECEIPT_URL_TTL_SECONDS,
+    expiresInSeconds: downloadUrl.expiresInSeconds,
     correlationId: ctx.correlationId,
   });
+}
+
+/**
+ * GET /api/v1/payments/booking/:bookingId/receipt/download
+ * Issue a short-lived participant-scoped receipt download token.
+ */
+export async function getReceiptDownloadUrl(req: AuthRequest, res: Response): Promise<void> {
+  const bookingId = req.params.bookingId ?? req.params.id;
+  if (typeof bookingId !== 'string' || !bookingId.trim()) {
+    res.status(400).json({ error: { code: 'INVALID_BOOKING_ID', message: 'Booking ID is required' } });
+    return;
+  }
+
+  const ctx = resolveCorrelation(req, bookingId);
+  applyCorrelationHeaders(res, ctx);
+  const participant = await resolveBookingParticipant(req, bookingId);
+  if (!participant.ok) {
+    res.status(participant.status).json(correlatedError(ctx, participant.code, participant.message));
+    return;
+  }
+
+  try {
+    const snapshot = await getReceiptSnapshot(bookingId);
+    if (!snapshot) {
+      res.status(404).json(correlatedError(ctx, 'RECEIPT_NOT_FOUND', 'Receipt snapshot not found'));
+      return;
+    }
+    const download = await createReceiptDownloadUrl({
+      bookingId,
+      receiptId: snapshot.id,
+      requesterId: req.userId!,
+      role: participant.role,
+    });
+    res.json({ ...download, correlationId: ctx.correlationId });
+  } catch (err) {
+    const code = (err as { code?: string }).code ?? 'RECEIPT_DOWNLOAD_FAILED';
+    const status = code === 'FORBIDDEN' ? 403 : 404;
+    res.status(status).json(correlatedError(ctx, code, err instanceof Error ? err.message : 'Receipt download failed'));
+  }
 }
 
 /**
@@ -1132,14 +1259,9 @@ export async function downloadReceipt(req: AuthRequest, res: Response): Promise<
   applyCorrelationHeaders(res, ctx);
 
   try {
-    const { pdf, filename } = await createReceiptDownloadUrl
-      ? await (async () => {
-          const { verifyReceiptDownloadToken, renderReceiptPdf } = await import('@/services/receipt.service.js');
-          const verified = await verifyReceiptDownloadToken({ receiptId, token, requesterId: req.userId! });
-          const rendered = await renderReceiptPdf(verified.receiptId);
-          return { pdf: rendered.pdf, filename: rendered.filename };
-        })()
-      : { pdf: Buffer.alloc(0), filename: 'receipt.pdf' };
+    const { verifyReceiptDownloadToken, renderReceiptPdf } = await import('@/services/receipt.service.js');
+    const verified = await verifyReceiptDownloadToken({ receiptId, token, requesterId: req.userId! });
+    const { pdf, filename } = await renderReceiptPdf(verified.receiptId);
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);

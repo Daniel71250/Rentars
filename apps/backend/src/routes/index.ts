@@ -13,6 +13,7 @@ import healthRoutes from './health.routes.js';
 import readinessRoutes from './readiness.routes.js';
 import hostRoutes from './host.routes.js';
 import locationRoutes from './location.routes.js';
+import messageRoutes from './message.routes.js';
 import notificationRoutes from './notification.routes.js';
 import paymentRoutes from './payment.routes.js';
 import probeRoutes from './probe.routes.js';
@@ -24,6 +25,25 @@ import policyRoutes from './policy.routes.js';
 import privacyRoutes from './privacy.routes.js';
 import supportRoutes from './support.routes.js';
 import stellarRoutes from './stellar.routes.js';
+import messageRoutes from './message.routes.js';
+
+/**
+ * Metadata describing how a route module is mounted.
+ *
+ * This is the single source of truth consumed by the OpenAPI drift check
+ * (`scripts/check-openapi-drift.ts`) so the generated spec can be compared
+ * against the actual route tree instead of a hand-maintained list.
+ */
+export interface MountedRouteModule {
+  /** Mount prefix relative to the parent router (e.g. `/auth`). */
+  prefix: string;
+  /** The Express router mounted at `prefix`. */
+  router: Router;
+  /** API version the module is served under (`v1`, `v2`, or `unversioned`). */
+  apiVersion: 'v1' | 'v2' | 'unversioned';
+  /** Whether the deprecation header middleware applies to this module. */
+  deprecationMiddleware: boolean;
+}
 
 const router = Router();
 
@@ -34,6 +54,11 @@ const router = Router();
 // See ./health.routes.ts for the check implementation.
 
 router.use(healthRoutes);
+
+/** Route modules mounted outside the versioned API surface. */
+export const unversionedRouteModules: MountedRouteModule[] = [
+  { prefix: '/', router: healthRoutes, apiVersion: 'unversioned', deprecationMiddleware: false },
+];
 
 // ── API v1 Routes ─────────────────────────────────────────────────────────────
 //
@@ -47,30 +72,43 @@ const apiV1 = Router();
 // Inject Deprecation/Sunset headers for registered deprecated endpoints.
 apiV1.use(autoDeprecationHeaders);
 
+/**
+ * Route modules mounted under /api/v1.
+ *
+ * Order here is the mount order; the OpenAPI drift check walks this list to
+ * verify every public route is documented with the correct method, path,
+ * security and response contract.
+ */
+export const v1RouteModules: MountedRouteModule[] = [
+  { prefix: '/auth', router: authRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/admin', router: adminRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/blocks', router: blockRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/client-errors', router: clientErrorRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/bookings', router: bookingRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/calendar', router: calendarFeedRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/email', router: emailWebhookRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/follows', router: followRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/host', router: hostRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/properties', router: propertyRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/locations', router: locationRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/reviews', router: reviewRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/notifications', router: notificationRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/payments', router: paymentRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/push', router: pushRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/probes', router: probeRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/exchange-rates', router: exchangeRateRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/saved-searches', router: savedSearchRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/policy', router: policyRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/privacy', router: privacyRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/support/cases', router: supportRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/stellar', router: stellarRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+  { prefix: '/', router: readinessRoutes, apiVersion: 'v1', deprecationMiddleware: true },
+];
+
 // Mount all route modules under /api/v1
-apiV1.use('/auth', authRoutes);
-apiV1.use('/admin', adminRoutes);
-apiV1.use('/blocks', blockRoutes);
-apiV1.use('/client-errors', clientErrorRoutes);
-apiV1.use('/bookings', bookingRoutes);
-apiV1.use('/calendar', calendarFeedRoutes);
-apiV1.use('/email', emailWebhookRoutes);
-apiV1.use('/follows', followRoutes);
-apiV1.use('/host', hostRoutes);
-apiV1.use('/properties', propertyRoutes);
-apiV1.use('/locations', locationRoutes);
-apiV1.use('/reviews', reviewRoutes);
-apiV1.use('/notifications', notificationRoutes);
-apiV1.use('/payments', paymentRoutes);
-apiV1.use('/push', pushRoutes);
-apiV1.use('/probes', probeRoutes);
-apiV1.use('/exchange-rates', exchangeRateRoutes);
-apiV1.use('/saved-searches', savedSearchRoutes);
-apiV1.use('/policy', policyRoutes);
-apiV1.use('/privacy', privacyRoutes);
-apiV1.use('/support/cases', supportRoutes);
-apiV1.use('/stellar', stellarRoutes);
-apiV1.use(readinessRoutes);
+for (const { prefix, router: routeModule } of v1RouteModules) {
+  apiV1.use(prefix, routeModule);
+}
 
 router.use('/api/v1', apiV1);
 
@@ -108,5 +146,37 @@ apiV2.get('/', (_req: Request, res: Response) => {
 });
 
 router.use('/api/v2', apiV2);
+
+/** Route modules mounted under /api/v2 (currently only the placeholder). */
+export const v2RouteModules: MountedRouteModule[] = [
+  { prefix: '/', router: apiV2, apiVersion: 'v2', deprecationMiddleware: false },
+];
+
+/**
+ * Full mount manifest for the API surface, used by the OpenAPI drift check
+ * and spec generator. Each entry records the absolute mount path, the API
+ * version and whether deprecation headers are applied.
+ */
+export const routeMountManifest: Array<{
+  mountPath: string;
+  apiVersion: MountedRouteModule['apiVersion'];
+  deprecationMiddleware: boolean;
+}> = [
+  ...unversionedRouteModules.map((m) => ({
+    mountPath: m.prefix,
+    apiVersion: m.apiVersion,
+    deprecationMiddleware: m.deprecationMiddleware,
+  })),
+  ...v1RouteModules.map((m) => ({
+    mountPath: `/api/v1${m.prefix === '/' ? '' : m.prefix}`,
+    apiVersion: m.apiVersion,
+    deprecationMiddleware: m.deprecationMiddleware,
+  })),
+  ...v2RouteModules.map((m) => ({
+    mountPath: `/api/v2${m.prefix === '/' ? '' : m.prefix}`,
+    apiVersion: m.apiVersion,
+    deprecationMiddleware: m.deprecationMiddleware,
+  })),
+];
 
 export default router;

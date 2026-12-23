@@ -8,9 +8,12 @@ dist
 .env.local
 .env*.local
 .env.production
-.env.staging
-*.lock
-target/
+# NOTE: lockfiles are deliberately COMMITTED so CI installs are frozen and
+# reproducible (root yarn.lock, apps/backend/bun.lock, apps/contracts/Cargo.lock).
+# npm lockfiles are intentionally NOT committed: npm is not a supported package
+# manager in any workspace (see docs/PACKAGE_MANAGERS.md).
+package-lock.json
+**/package-lock.json
 target
 coverage/
 coverage
@@ -46,8 +49,17 @@ __snapshots__/
 __snapshots__
 snapshots/
 snapshots
-*.wasm
+
+# ── Local noise and generated artifacts (#1197–#1200 batch) ──────────────────
+# Keep pushes limited to reviewed work: editor/agent config, dispute scratch
+# files, snapshot folders, Playwright output, and generated bundle reports are
+# never committed from a working clone.
+.claude/
 .vscode/
-.idea/
-*.swp
-*.swo
+*.dispute.tmp
+*.tmp
+*-snapshots/
+**/playwright-report/
+**/test-results/
+**/visual-regression.spec.ts-snapshots/
+bundle-report.json

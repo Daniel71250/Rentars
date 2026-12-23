@@ -16,7 +16,6 @@
  */
 
 import jwt from 'jsonwebtoken';
-import crypto from 'crypto';
 
 function getTTLDays(): number {
   const defaultTTL = 30;
@@ -32,7 +31,7 @@ function getTTLDays(): number {
     return defaultTTL;
   }
 
-  return parsed;
+  return Math.min(parsed, defaultTTL);
 }
 
 const TTL_DAYS = getTTLDays();
@@ -45,25 +44,30 @@ function signingKey(): string {
 }
 
 const FRONTEND_URL = process.env.FRONTEND_URL ?? 'https://rentars.app';
+const FRONTEND_ORIGIN = new URL(FRONTEND_URL).origin;
 
 // ─── Token payload ────────────────────────────────────────────────────────────
 
 /**
  * Minimal claims carried by a preference token.
  *
- * Only the recipient id (`sub`), the purpose discriminator (`pur`), the
- * preference scope (`scp`) and the token version (`ver`) are encoded. No
- * profile, booking or payment claims are ever included, and the token is
- * rejected by any route that requires a normal authenticated session.
+ * The only custom claims are the recipient id (`sub`), purpose (`pur`),
+ * preference scope (`scp`) and token version (`ver`). The JWT audience is
+ * restricted to the configured frontend origin; no profile, booking or
+ * payment claims are included.
  */
 interface PrefTokenPayload {
   sub: string;  // userId — recipient only
   pur: 'pref';  // purpose discriminator — guards against re-use of other JWT types
   scp: 'preferences'; // scope — preference management only
   ver: number;  // token version — supports rotation / revocation
+  aud: string;
+  iat: number;
+  exp: number;
 }
 
 export const PREFERENCE_TOKEN_SCOPE = 'preferences' as const;
+const ALLOWED_CLAIMS = new Set(['sub', 'pur', 'scp', 'ver', 'aud', 'iat', 'exp']);
 
 // ─── Token version / revocation store ─────────────────────────────────────────
 
@@ -71,9 +75,10 @@ export const PREFERENCE_TOKEN_SCOPE = 'preferences' as const;
  * In-memory revocation store keyed by userId -> minimum accepted token version.
  * Tokens with a `ver` lower than the stored minimum are rejected.
  *
- * A production deployment should back this with a persistent store (e.g. a
- * `pref_token_version` column on the users table); the interface below keeps
- * the service testable and swappable.
+ * This process-local store is useful for immediate revocation within one
+ * worker. Rotating PREF_TOKEN_SECRET invalidates all outstanding tokens across
+ * workers; deployments requiring per-user revocation across workers should
+ * back versions with a persistent store.
  */
 const revokedVersions = new Map<string, number>();
 
@@ -83,7 +88,11 @@ const revokedVersions = new Map<string, number>();
  */
 export function revokePreferenceTokens(userId: string, nextVersion?: number): number {
   const current = revokedVersions.get(userId) ?? 0;
-  const version = nextVersion ?? current + 1;
+  const requestedVersion =
+    typeof nextVersion === 'number' && Number.isSafeInteger(nextVersion) && nextVersion > current
+      ? nextVersion
+      : current + 1;
+  const version = Math.max(current + 1, requestedVersion);
   revokedVersions.set(userId, version);
   return version;
 }
@@ -102,50 +111,6 @@ export function resetPreferenceTokenRevocations(): void {
   revokedVersions.clear();
 }
 
-// ─── Constant-time signature verification ─────────────────────────────────────
-
-function base64UrlDecode(input: string): Buffer {
-  const padded = input.replace(/-/g, '+').replace(/_/g, '/');
-  const pad = padded.length % 4 === 0 ? '' : '='.repeat(4 - (padded.length % 4));
-  return Buffer.from(padded + pad, 'base64');
-}
-
-function constantTimeEqual(a: Buffer, b: Buffer): boolean {
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
-}
-
-/**
- * Verify the JWT signature in constant time using the established signing key.
- * Returns the decoded payload only when the signature is valid.
- */
-function verifySignatureConstantTime(token: string): PrefTokenPayload | null {
-  const segments = token.split('.');
-  if (segments.length !== 3) return null;
-  if (segments.some((segment) => segment.length === 0)) return null;
-
-  const [headerB64, payloadB64, signatureB64] = segments;
-  const signingInput = `${headerB64}.${payloadB64}`;
-
-  const expected = crypto
-    .createHmac('sha256', signingKey())
-    .update(signingInput)
-    .digest();
-
-  const provided = base64UrlDecode(signatureB64);
-
-  if (!constantTimeEqual(expected, provided)) {
-    return null;
-  }
-
-  try {
-    const payload = JSON.parse(base64UrlDecode(payloadB64).toString('utf8')) as PrefTokenPayload;
-    return payload;
-  } catch {
-    return null;
-  }
-}
-
 // ─── Public API ───────────────────────────────────────────────────────────────
 
 /**
@@ -153,25 +118,38 @@ function verifySignatureConstantTime(token: string): PrefTokenPayload | null {
  * The token is safe to embed in email URLs.
  */
 export function generatePreferenceToken(userId: string): string {
-  const payload: PrefTokenPayload = {
+  const payload: Omit<PrefTokenPayload, 'aud' | 'iat' | 'exp'> = {
     sub: userId,
     pur: 'pref',
     scp: PREFERENCE_TOKEN_SCOPE,
     ver: getMinimumTokenVersion(userId),
   };
-  return jwt.sign(payload, signingKey(), { expiresIn: TTL_SECONDS });
+  return jwt.sign(payload, signingKey(), {
+    algorithm: 'HS256',
+    audience: FRONTEND_ORIGIN,
+    expiresIn: TTL_SECONDS,
+  });
 }
 
 /**
  * Validate that a decoded payload carries only the expected preference scope.
  */
-export function hasValidPreferenceScope(payload: Partial<PrefTokenPayload> | null | undefined): boolean {
-  if (!payload) return false;
+export function hasValidPreferenceScope(payload: unknown): payload is PrefTokenPayload {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  const claims = payload as Record<string, unknown>;
+  if (Object.keys(claims).some((claim) => !ALLOWED_CLAIMS.has(claim))) return false;
   return (
-    payload.pur === 'pref' &&
-    payload.scp === PREFERENCE_TOKEN_SCOPE &&
-    typeof payload.sub === 'string' &&
-    payload.sub.length > 0
+    claims.pur === 'pref' &&
+    claims.scp === PREFERENCE_TOKEN_SCOPE &&
+    typeof claims.sub === 'string' &&
+    claims.sub.length > 0 &&
+    claims.aud === FRONTEND_ORIGIN &&
+    typeof claims.ver === 'number' &&
+    Number.isSafeInteger(claims.ver) &&
+    typeof claims.iat === 'number' &&
+    Number.isSafeInteger(claims.iat) &&
+    typeof claims.exp === 'number' &&
+    Number.isSafeInteger(claims.exp)
   );
 }
 
@@ -187,38 +165,22 @@ export function verifyPreferenceToken(token: string): string | null {
     return null;
   }
 
-  const segments = token.split('.');
-  if (segments.length !== 3) {
-    return null;
-  }
-
-  if (segments.some((segment) => segment.length === 0)) {
-    return null;
-  }
-
-  // Constant-time signature check first — never trust unverified claims.
-  const payload = verifySignatureConstantTime(token);
-  if (!payload) return null;
-
-  if (!hasValidPreferenceScope(payload)) return null;
-
-  // Enforce expiry explicitly (defence in depth alongside jwt.verify).
-  const exp = (payload as unknown as { exp?: number }).exp;
-  if (typeof exp !== 'number' || exp * 1000 <= Date.now()) {
-    return null;
-  }
-
-  // Enforce token version / revocation.
-  const minVersion = getMinimumTokenVersion(payload.sub);
-  if (typeof payload.ver !== 'number' || payload.ver < minVersion) {
-    return null;
-  }
-
-  // Final verification through the established library (checks alg, exp, etc.).
   try {
-    const decoded = jwt.verify(token, signingKey()) as PrefTokenPayload;
-    if (!hasValidPreferenceScope(decoded)) return null;
-    return decoded.sub;
+    const decoded = jwt.verify(token, signingKey(), {
+      algorithms: ['HS256'],
+      audience: FRONTEND_ORIGIN,
+    });
+    if (typeof decoded === 'string' || !hasValidPreferenceScope(decoded)) return null;
+
+    const payload = decoded;
+    const now = Math.floor(Date.now() / 1000);
+    if (payload.iat > now || payload.exp <= now) return null;
+
+    // Enforce token version / revocation.
+    const minVersion = getMinimumTokenVersion(payload.sub);
+    if (payload.ver < minVersion) return null;
+
+    return payload.sub;
   } catch {
     return null;
   }
@@ -241,9 +203,8 @@ export function buildPreferenceUrlForUser(userId: string): string {
 
 /**
  * Build a confirmation URL for destructive preference changes (e.g. full
- * unsubscribe). Email clients that prefetch links hit this confirmation page
- * rather than performing the change directly, preventing accidental
- * unsubscribes.
+ * unsubscribe). Loading the URL only displays a confirmation step; the
+ * recipient must explicitly confirm before preferences are changed.
  */
 export function buildPreferenceConfirmationUrl(token: string, action: string): string {
   const params = new URLSearchParams({

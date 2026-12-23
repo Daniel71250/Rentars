@@ -1,8 +1,10 @@
-import type { Request, Response } from 'express';
+import type { Response } from 'express';
 import type { AuthRequest } from '../middleware/auth.middleware.js';
 import {
   savePushSubscription,
+  refreshPushSubscription,
   removePushSubscription,
+  removeAllPushSubscriptionsForUser,
   getUserPushSubscriptions,
   validatePushSubscription,
 } from '../services/push.service.js';
@@ -73,7 +75,6 @@ export async function registerPushSubscription(req: AuthRequest, res: Response):
       // is treated as a successful no-op so clients can safely retry.
       res.status(200).json({
         message: 'Push subscription already registered',
-        subscription: result.data,
         duplicate: true,
       });
       return;
@@ -93,8 +94,33 @@ export async function registerPushSubscription(req: AuthRequest, res: Response):
 
   res.status(201).json({
     message: 'Push subscription registered successfully',
-    subscription: result.data,
   });
+}
+
+export async function renewPushSubscription(req: AuthRequest, res: Response): Promise<void> {
+  const userId = req.userId;
+  if (!userId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const { subscription } = req.body;
+  const validationError = validatePushSubscription(subscription);
+  if (validationError) {
+    res.status(400).json({ error: validationError });
+    return;
+  }
+
+  let result = await refreshPushSubscription(userId, subscription);
+  if (!result.success && result.error === 'Subscription not found for user') {
+    result = await savePushSubscription(userId, subscription);
+  }
+  if (!result.success) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+
+  res.json({ message: 'Push subscription renewed successfully' });
 }
 
 export async function unregisterPushSubscription(req: AuthRequest, res: Response): Promise<void> {
@@ -129,39 +155,20 @@ export async function unregisterPushSubscription(req: AuthRequest, res: Response
   res.json({ message: 'Push subscription removed successfully' });
 }
 
-export async function revokeAllPushSubscriptions(req: AuthRequest, res: Response): Promise<void> {
+export async function detachAllPushSubscriptions(req: AuthRequest, res: Response): Promise<void> {
   const userId = req.userId;
   if (!userId) {
     res.status(401).json({ error: 'Unauthorized' });
     return;
   }
 
-  const existing = await getUserPushSubscriptions(userId);
-  if (!existing.success) {
-    res.status(500).json({ error: existing.error });
+  const result = await removeAllPushSubscriptionsForUser(userId);
+  if (!result.success) {
+    res.status(500).json({ error: result.error });
     return;
   }
 
-  const subscriptions = existing.data ?? [];
-  let removed = 0;
-  let failed = 0;
-
-  for (const subscription of subscriptions) {
-    const endpoint = (subscription as { endpoint?: string } | null)?.endpoint;
-    if (!endpoint) continue;
-    const result = await removePushSubscription(userId, endpoint);
-    if (result.success) {
-      removed += 1;
-    } else {
-      failed += 1;
-    }
-  }
-
-  res.json({
-    message: 'Push subscriptions revoked successfully',
-    removed,
-    failed,
-  });
+  res.json({ message: 'Push subscriptions detached successfully' });
 }
 
 export async function listPushSubscriptions(req: AuthRequest, res: Response): Promise<void> {
@@ -178,7 +185,6 @@ export async function listPushSubscriptions(req: AuthRequest, res: Response): Pr
   }
 
   res.json({
-    subscriptions: result.data,
     count: result.data?.length ?? 0,
   });
 }

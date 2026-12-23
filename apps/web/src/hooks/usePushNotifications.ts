@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
-export interface PushSubscription {
+export interface PushSubscriptionData {
   endpoint: string;
   keys: {
     p256dh: string;
@@ -17,40 +17,43 @@ export interface UsePushNotificationsReturn {
   isSubscribed: boolean;
   isLoading: boolean;
   error: string | null;
-  /** Explicit browser notification permission state, surfaced for the UI. */
   permission: PushPermissionState;
-  subscribe: () => Promise<void>;
-  unsubscribe: () => Promise<void>;
+  subscribe: () => Promise<boolean>;
+  unsubscribe: () => Promise<boolean>;
 }
 
+const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
+const PUSH_URL = `${API_URL}/api/v1/push`;
 const UNSUPPORTED_MESSAGE =
-  'Push notifications are not supported in this browser. Other notification channels remain available.';
+  'Push notifications are not supported in this browser. Email notifications remain available.';
 const DENIED_MESSAGE =
-  'Push notifications are blocked. Enable them in your browser settings to receive push notifications.';
+  'Push notifications are blocked. Allow them in your browser settings, then try again.';
 
-function serializeSubscription(subscription: PushSubscription): PushSubscription {
-  const json = subscription.toJSON();
-  return {
-    endpoint: subscription.endpoint,
-    keys: {
-      p256dh: json.keys?.p256dh ?? '',
-      auth: json.keys?.auth ?? '',
-    },
-  };
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const token = typeof window === 'undefined' ? null : localStorage.getItem('token');
+  return token ? { Authorization: `Bearer ${token}`, ...extra } : extra;
 }
 
-async function registerSubscription(subscription: PushSubscription): Promise<void> {
-  const response = await fetch('/api/v1/push/subscribe', {
+function serializeSubscription(subscription: PushSubscription): PushSubscriptionData | null {
+  const json = subscription.toJSON();
+  const p256dh = json.keys?.p256dh;
+  const auth = json.keys?.auth;
+  if (!subscription.endpoint || !p256dh || !auth) return null;
+  return { endpoint: subscription.endpoint, keys: { p256dh, auth } };
+}
+
+async function postSubscription(
+  path: 'subscribe' | 'renew',
+  subscription: PushSubscriptionData,
+): Promise<void> {
+  const response = await fetch(`${PUSH_URL}/${path}`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ subscription }),
     credentials: 'include',
   });
-
   if (!response.ok) {
-    throw new Error(`Failed to register subscription: ${response.statusText}`);
+    throw new Error(`Could not sync push subscription (${response.status})`);
   }
 }
 
@@ -63,94 +66,97 @@ export function usePushNotifications(): UsePushNotificationsReturn {
 
   useEffect(() => {
     let cancelled = false;
+    const supported =
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      'serviceWorker' in navigator &&
+      'PushManager' in window;
 
-    const checkSupport = async () => {
-      if (
-        typeof window === 'undefined' ||
-        !('serviceWorker' in navigator) ||
-        !('PushManager' in window)
-      ) {
-        if (!cancelled) {
-          setIsSupported(false);
-          setPermission('unsupported');
-        }
-        return;
-      }
+    if (!supported) {
+      setIsSupported(false);
+      setPermission('unsupported');
+      return;
+    }
 
-      // Never request permission on mount; only read the current state.
-      const currentPermission: PushPermissionState =
-        'Notification' in window
-          ? (Notification.permission as PushPermissionState)
-          : 'default';
+    setIsSupported(true);
+    setPermission(Notification.permission);
 
-      if (!cancelled) {
-        setPermission(currentPermission);
-      }
-
-      try {
-        const registration = await navigator.serviceWorker.ready;
+    void navigator.serviceWorker.ready
+      .then(async (registration) => {
         const subscription = await registration.pushManager.getSubscription();
-
         if (cancelled) return;
 
-        setIsSupported(true);
-        setIsSubscribed(!!subscription);
-
-        if (subscription && currentPermission === 'granted') {
-          // Renew/refresh the existing subscription with the backend so the
-          // stored endpoint and keys stay in sync (idempotent registration).
-          try {
-            await registerSubscription(serializeSubscription(subscription));
-          } catch (err) {
-            console.error('[PushNotifications] Subscription refresh error:', err);
+        if (subscription && Notification.permission !== 'granted') {
+          const response = await fetch(`${PUSH_URL}/unsubscribe`, {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ endpoint: subscription.endpoint }),
+            credentials: 'include',
+          });
+          if (!response.ok && response.status !== 404) {
+            throw new Error(`Could not remove inactive push subscription (${response.status})`);
           }
+          await subscription.unsubscribe();
         }
-      } catch {
-        if (!cancelled) {
-          setIsSupported(false);
-          setPermission('unsupported');
-        }
-      }
-    };
 
-    checkSupport();
+        setIsSubscribed(Boolean(subscription) && Notification.permission === 'granted');
+
+        if (subscription && Notification.permission === 'granted') {
+          const serialized = serializeSubscription(subscription);
+          if (serialized) await postSubscription('renew', serialized);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Could not load push subscription');
+        }
+      });
 
     return () => {
       cancelled = true;
     };
   }, []);
 
-  const subscribe = useCallback(async () => {
+  const subscribe = useCallback(async (): Promise<boolean> => {
     if (!isSupported) {
       setError(UNSUPPORTED_MESSAGE);
-      return;
+      return false;
     }
 
     setIsLoading(true);
     setError(null);
-
     try {
-      if ('Notification' in window) {
-        const result = await Notification.requestPermission();
-        setPermission(result as PushPermissionState);
-        if (result !== 'granted') {
-          throw new Error(
-            result === 'denied' ? DENIED_MESSAGE : 'Notification permission was not granted',
-          );
+      // Permission is requested only as a result of the user's enable action.
+      const requestedPermission = await Notification.requestPermission();
+      setPermission(requestedPermission);
+      if (requestedPermission !== 'granted') {
+        if (requestedPermission === 'denied') {
+          const registration = await navigator.serviceWorker.ready;
+          const existing = await registration.pushManager.getSubscription();
+          if (existing) {
+            const response = await fetch(`${PUSH_URL}/unsubscribe`, {
+              method: 'POST',
+              headers: authHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify({ endpoint: existing.endpoint }),
+              credentials: 'include',
+            });
+            if (!response.ok && response.status !== 404) {
+              throw new Error(`Could not remove blocked push subscription (${response.status})`);
+            }
+            await existing.unsubscribe();
+          }
+          setIsSubscribed(false);
         }
+        throw new Error(requestedPermission === 'denied'
+          ? DENIED_MESSAGE
+          : 'Notification permission was not granted');
       }
+
+      const vapidPublicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
+      if (!vapidPublicKey) throw new Error('Push notifications are not configured');
 
       const registration = await navigator.serviceWorker.ready;
-      const vapidPublicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
-
-      if (!vapidPublicKey) {
-        throw new Error('VAPID public key is not configured');
-      }
-
-      // Reuse an existing subscription when present so repeated calls are
-      // idempotent and do not create duplicate registrations.
       let subscription = await registration.pushManager.getSubscription();
-
       if (!subscription) {
         subscription = await registration.pushManager.subscribe({
           userVisibleOnly: true,
@@ -158,80 +164,95 @@ export function usePushNotifications(): UsePushNotificationsReturn {
         });
       }
 
-      await registerSubscription(serializeSubscription(subscription));
-
+      const serialized = serializeSubscription(subscription);
+      if (!serialized) throw new Error('The browser returned an incomplete push subscription');
+      await postSubscription('subscribe', serialized);
       setIsSubscribed(true);
+      return true;
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to subscribe to push notifications';
+      const message = err instanceof Error ? err.message : 'Failed to enable push notifications';
       setError(message);
-      console.error('[PushNotifications] Subscribe error:', err);
+      return false;
     } finally {
       setIsLoading(false);
     }
   }, [isSupported]);
 
-  const unsubscribe = useCallback(async () => {
+  const unsubscribe = useCallback(async (): Promise<boolean> => {
     if (!isSupported) {
       setError(UNSUPPORTED_MESSAGE);
-      return;
+      return false;
     }
 
     setIsLoading(true);
     setError(null);
-
     try {
       const registration = await navigator.serviceWorker.ready;
       const subscription = await registration.pushManager.getSubscription();
-
-      if (subscription) {
-        const response = await fetch('/api/v1/push/unsubscribe', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
+      const response = subscription
+        ? await fetch(`${PUSH_URL}/unsubscribe`, {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ endpoint: subscription.endpoint }),
             credentials: 'include',
-          });
-
-        if (!response.ok) {
-          throw new Error(`Failed to unregister subscription: ${response.statusText}`);
-        }
-
-        await subscription.unsubscribe();
-      } else {
-        // The browser subscription is already gone (e.g. revoked via browser
-        // controls); still ask the backend to drop any stored record.
-        const response = await fetch('/api/v1/push/unsubscribe', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            body: JSON.stringify({}),
+          })
+        : await fetch(`${PUSH_URL}/detach`, {
+            method: 'POST',
+            headers: authHeaders(),
             credentials: 'include',
           });
 
-        if (!response.ok && response.status !== 404) {
-          throw new Error(`Failed to unregister subscription: ${response.statusText}`);
-        }
+      if (!response.ok && response.status !== 404) {
+        throw new Error(`Could not revoke push subscription (${response.status})`);
       }
-
+      if (subscription) {
+        const revoked = await subscription.unsubscribe();
+        if (!revoked) throw new Error('The browser could not revoke the push subscription');
+      }
       setIsSubscribed(false);
+      return true;
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to unsubscribe from push notifications';
+      const message = err instanceof Error ? err.message : 'Failed to disable push notifications';
       setError(message);
-      console.error('[PushNotifications] Unsubscribe error:', err);
+      return false;
     } finally {
       setIsLoading(false);
     }
   }, [isSupported]);
 
-  return {
-    isSupported,
-    isSubscribed,
-    isLoading,
-    error,
-    permission,
-    subscribe,
-    unsubscribe,
-  };
+  useEffect(() => {
+    const handleSubscriptionChange = (event: MessageEvent) => {
+      if (event.data?.type !== 'PUSH_SUBSCRIPTION_CHANGED') return;
+      void (async () => {
+        try {
+          const oldEndpoint = event.data.oldEndpoint;
+          if (typeof oldEndpoint === 'string') {
+            const response = await fetch(`${PUSH_URL}/unsubscribe`, {
+              method: 'POST',
+              headers: authHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify({ endpoint: oldEndpoint }),
+              credentials: 'include',
+            });
+            if (!response.ok && response.status !== 404) {
+              throw new Error(`Could not remove expired push subscription (${response.status})`);
+            }
+          }
+          const subscription = event.data.subscription as PushSubscriptionData | undefined;
+          if (subscription?.endpoint && subscription.keys?.p256dh && subscription.keys?.auth) {
+            await postSubscription('renew', subscription);
+            setIsSubscribed(true);
+          }
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'Could not renew push subscription');
+        }
+      })();
+    };
+
+    navigator.serviceWorker?.addEventListener('message', handleSubscriptionChange);
+    return () => navigator.serviceWorker?.removeEventListener('message', handleSubscriptionChange);
+  }, []);
+
+  return { isSupported, isSubscribed, isLoading, error, permission, subscribe, unsubscribe };
 }
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array {

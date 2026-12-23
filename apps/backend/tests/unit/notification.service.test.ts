@@ -6,22 +6,24 @@ import { describe, it, expect, mock, beforeEach } from 'bun:test';
 
 // ── Build a reusable chainable supabase mock ─────────────────────────────────
 
+const queryTraces: Array<Array<{ method: string; args: unknown[] }>> = [];
+
 function chain(result: unknown) {
-  const node: Record<string, unknown> = {
-    select: mock(() => node),
-    insert: mock(() => node),
-    update: mock(() => node),
-    delete: mock(() => node),
-    eq: mock(() => node),
-    not: mock(() => node),
-    or: mock(() => node),
-    order: mock(() => node),
-    // Return node (not a bare Promise) so callers can chain .or() after .limit().
-    // The `then` property makes the node itself thenable so `await node` resolves.
-    limit: mock(() => node),
-    single: mock(async () => result),
-    then: (resolve: (v: unknown) => unknown) => Promise.resolve(result).then(resolve),
-  };
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+  const node: Record<string, unknown> = {};
+  for (const method of ['select', 'insert', 'update', 'delete', 'eq', 'in', 'not', 'or', 'order', 'limit']) {
+    node[method] = mock((...args: unknown[]) => {
+      calls.push({ method, args });
+      return node;
+    });
+  }
+  node.range = mock((...args: unknown[]) => {
+    calls.push({ method: 'range', args });
+    return Promise.resolve(result);
+  });
+  node.single = mock(async () => result);
+  node.then = (resolve: (v: unknown) => unknown) => Promise.resolve(result).then(resolve);
+  queryTraces.push(calls);
   return node;
 }
 
@@ -49,8 +51,10 @@ import {
   getNotifications,
   markAsRead,
   markAllAsRead,
+  deleteNotifications,
   deleteNotification,
   getNotificationsCursor,
+  evaluateNotificationPreference,
 } from '../../src/services/notification.service.js';
 import { decodeCursor } from '../../src/utils/cursor.js';
 
@@ -106,6 +110,67 @@ describe('notification.service', () => {
       const result = await createNotification('u1', 'dispute_initiated', {});
       expect(result.success).toBe(true);
       expect(result.data?.type).toBe('dispute_initiated');
+    });
+  });
+
+  describe('canonical notification preference evaluation', () => {
+    const enabledPreferences = {
+      user_id: 'u1',
+      email_notifications: true,
+      push_notifications: true,
+      notification_types: { booking_reminder: true },
+    };
+
+    it('applies optional type preferences consistently across channels', () => {
+      for (const channel of ['in_app', 'email', 'push'] as const) {
+        expect(
+          evaluateNotificationPreference(enabledPreferences, 'booking_reminder', channel).allowed,
+        ).toBe(true);
+
+        const disabled = {
+          ...enabledPreferences,
+          email_notifications: channel !== 'email',
+          push_notifications: channel !== 'push',
+          notification_types: { booking_reminder: false },
+        };
+        expect(
+          evaluateNotificationPreference(disabled, 'booking_reminder', channel).allowed,
+        ).toBe(false);
+      }
+    });
+
+    it('treats required transactional notices as required on every channel', () => {
+      const disabled = {
+        ...enabledPreferences,
+        email_notifications: false,
+        push_notifications: false,
+        notification_types: { booking_confirmed: false },
+      };
+      for (const channel of ['in_app', 'email', 'push'] as const) {
+        expect(evaluateNotificationPreference(disabled, 'booking_confirmed', channel)).toEqual({
+          allowed: true,
+          reason: 'required',
+          required: true,
+        });
+      }
+    });
+
+    it('uses the latest saved preferences instead of event creation preferences', () => {
+      const atCreation = {
+        ...enabledPreferences,
+        notification_types: { booking_reminder: true },
+      };
+      const atDelivery = {
+        ...enabledPreferences,
+        notification_types: { booking_reminder: false },
+      };
+
+      expect(
+        evaluateNotificationPreference(atCreation, 'booking_reminder', 'in_app').allowed,
+      ).toBe(true);
+      expect(
+        evaluateNotificationPreference(atDelivery, 'booking_reminder', 'in_app').allowed,
+      ).toBe(false);
     });
   });
 
@@ -266,6 +331,39 @@ describe('notification.service', () => {
       const result = await getNotificationsCursor('u1');
       expect(result.success).toBe(false);
       expect(result.error).toBe('DB error');
+    });
+
+    it('applies account and unread filters within the authenticated user scope', async () => {
+      mockFrom.mockImplementation(() => chain({ data: [], error: null }));
+
+      const result = await getNotificationsCursor('u-account', null, 20, 'account', true);
+      const calls = queryTraces[queryTraces.length - 1];
+
+      expect(result.success).toBe(true);
+      expect(calls).toContainEqual({ method: 'eq', args: ['user_id', 'u-account'] });
+      expect(calls).toContainEqual({ method: 'eq', args: ['category', 'account'] });
+      expect(calls).toContainEqual({ method: 'eq', args: ['read', false] });
+    });
+  });
+
+  describe('deleteNotifications', () => {
+    it('scopes bulk deletion to the user and preserves payment and dispute events', async () => {
+      mockFrom.mockImplementation(() =>
+        chain({ data: [{ id: 'n1' }], error: null }),
+      );
+
+      const result = await deleteNotifications('u1', ['n1', 'n2']);
+      const calls = queryTraces[queryTraces.length - 1];
+
+      expect(result.success).toBe(true);
+      expect(result.data?.deleted).toBe(1);
+      expect(calls).toContainEqual({ method: 'eq', args: ['user_id', 'u1'] });
+      expect(calls).toContainEqual({ method: 'in', args: ['id', ['n1', 'n2']] });
+      expect(calls).toContainEqual({
+        method: 'not',
+        args: ['category', 'in', '("payment","dispute")'],
+      });
+      expect(calls.some((call) => call.method === 'not' && call.args[0] === 'type')).toBe(true);
     });
   });
 });

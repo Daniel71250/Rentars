@@ -26,6 +26,8 @@ mock.module('../../src/services/message.service.js', () => ({
   sendMessage: mockSendMessage,
   getConversation: mockGetConversation,
   markMessageRead: mockMarkMessageRead,
+  reportMessage: mock(async () => ({ success: true, data: { reportId: 'report-1' } })),
+  getReportedMessageEvidence: mock(async () => ({ success: true, data: {} })),
 }));
 
 const { default: messageRoutes } = await import('../../src/routes/message.routes.js');

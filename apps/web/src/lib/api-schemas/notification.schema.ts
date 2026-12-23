@@ -17,10 +17,23 @@ export const NotificationTypeSchema = z.enum([
   'system',
 ]);
 
+export const NotificationCategorySchema = z.enum([
+  'booking',
+  'payment',
+  'review',
+  'dispute',
+  'message',
+  'moderation',
+  'social',
+  'account',
+  'system',
+]);
+
 export const NotificationSchema = z.object({
   id: z.string().uuid(),
   user_id: z.string().uuid(),
   type: NotificationTypeSchema,
+  category: NotificationCategorySchema.optional(),
   data: z.record(z.unknown()).optional(),
   read: z.boolean(),
   created_at: z.string().datetime(),
@@ -33,5 +46,6 @@ export const NotificationListResponseSchema = z.object({
 });
 
 export type NotificationType = z.infer<typeof NotificationTypeSchema>;
+export type NotificationCategory = z.infer<typeof NotificationCategorySchema>;
 export type Notification = z.infer<typeof NotificationSchema>;
 export type NotificationListResponse = z.infer<typeof NotificationListResponseSchema>;

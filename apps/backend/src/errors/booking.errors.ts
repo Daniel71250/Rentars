@@ -1,3 +1,11 @@
+import {
+  ERROR_SCHEMA_VERSION,
+  ErrorResponseBody,
+  buildErrorResponse,
+  getRequestId,
+  safeMessageForCode,
+} from './api-error.schema';
+
 // Error codes for booking operations
 export enum BookingErrorCode {
   PROPERTY_NOT_FOUND = 'PROPERTY_NOT_FOUND',
@@ -53,23 +61,45 @@ export function getBookingErrorHttpStatus(code: BookingErrorCode): number {
 }
 
 // Sanitizes a booking error for client responses, ensuring conflict errors
-// do not leak another tenant's information.
-export function toBookingErrorResponse(error: BookingError): {
+// do not leak another tenant's information and that internal details never
+// reach the client. Responses follow the shared versioned error schema.
+export function toBookingErrorResponse(
+  error: BookingError,
+  requestId?: string,
+): {
   status: number;
-  body: { code: BookingErrorCode; message: string };
+  body: ErrorResponseBody;
 } {
   const status = getBookingErrorHttpStatus(error.code);
+  const correlationId = getRequestId(requestId);
+
   if (
     error.code === BookingErrorCode.BOOKING_CONFLICT ||
     error.code === BookingErrorCode.BOOKING_OVERLAP
   ) {
     return {
       status,
-      body: { code: error.code, message: BOOKING_CONFLICT_MESSAGE },
+      body: buildErrorResponse({
+        code: error.code,
+        message: BOOKING_CONFLICT_MESSAGE,
+        requestId: correlationId,
+        schemaVersion: ERROR_SCHEMA_VERSION,
+      }),
     };
   }
+
+  // Only expose validation-style details for client-correctable errors.
+  const details =
+    status === 400 && error.details ? error.details : undefined;
+
   return {
     status,
-    body: { code: error.code, message: error.message },
+    body: buildErrorResponse({
+      code: error.code,
+      message: safeMessageForCode(error.code, error.message),
+      requestId: correlationId,
+      details,
+      schemaVersion: ERROR_SCHEMA_VERSION,
+    }),
   };
 }

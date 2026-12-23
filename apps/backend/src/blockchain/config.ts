@@ -112,6 +112,10 @@ export const NETWORK_PASSPHRASE =
     ? SUPPORTED_NETWORKS[RESOLVED_NETWORK_NAME]
     : Networks.TESTNET);
 
+/** Active supported network name, derived from explicit config/passphrase. */
+export const STELLAR_NETWORK: StellarNetworkName =
+  resolveNetworkName(NETWORK_PASSPHRASE) ?? 'testnet';
+
 export const PROPERTY_LISTING_CONTRACT_ID =
   process.env.PROPERTY_LISTING_CONTRACT_ID ?? '';
 
@@ -422,3 +426,6 @@ export function assertBlockchainConfig(): void {
     );
   }
 }
+
+/** Backward-compatible name used by the contract registry. */
+export const assertValidStellarConfig = assertBlockchainConfig;
