@@ -4,6 +4,7 @@ import { loggingService } from '@/services/logging.service.js';
 import { structuredLog } from '@/middleware/logging.middleware.js';
 import { incCounter, clientErrorsTotal } from '@/middleware/metrics.middleware.js';
 import type { RequestWithId } from '@/middleware/logging.middleware.js';
+import { getRequestId } from '@/middleware/error.middleware.js';
 
 /**
  * Zod schema for the client-error payload.
@@ -43,9 +44,10 @@ export async function receiveClientError(req: Request, res: Response): Promise<v
 
   const { message, href, digest, context, timestamp, requestId: clientRequestId } = parsed.data;
 
-  // Use the server-assigned request-ID if the client didn't supply one
-  const serverRequestId = (req as RequestWithId).requestId;
-  const correlationId = clientRequestId ?? serverRequestId;
+  // Prefer the server-assigned request-ID so correlation IDs cannot be spoofed
+  // by the client; fall back to the client-supplied value only when absent.
+  const serverRequestId = (req as RequestWithId).requestId ?? getRequestId(req);
+  const correlationId = serverRequestId ?? clientRequestId;
   const contextLabel = context ?? 'unknown';
 
   // Emit a structured log entry for log-aggregation pipelines
@@ -65,20 +67,33 @@ export async function receiveClientError(req: Request, res: Response): Promise<v
   incCounter(clientErrorsTotal, { context: contextLabel });
 
   // Persist to the blockchain_logs table (best-effort — failure must not surface to client)
-  await loggingService.logBlockchainOperation(
-    'client_error',
-    {
+  try {
+    await loggingService.logBlockchainOperation(
+      'client_error',
+      {
+        source: 'browser',
+        context: contextLabel,
+        href: href ?? '',
+        digest: digest ?? '',
+        correlationId: correlationId ?? '',
+        reportedAt: timestamp ?? new Date().toISOString(),
+      },
+      undefined,
+      message,
+    );
+  } catch (err) {
+    // Never leak persistence/provider details to the client; log server-side only.
+    structuredLog({
+      level: 'error',
+      message: 'Failed to persist client error report',
+      timestamp: new Date().toISOString(),
+      requestId: correlationId,
       source: 'browser',
       context: contextLabel,
-      href: href ?? '',
-      digest: digest ?? '',
-      correlationId: correlationId ?? '',
-      reportedAt: timestamp ?? new Date().toISOString(),
-    },
-    undefined,
-    message,
-  );
+      error: err instanceof Error ? err.message : 'unknown',
+    });
+  }
 
-  // Always 204 — consistent response prevents enumeration
+  // Always 204 — consistent response prevents enumeration and exposes no internals
   res.status(204).end();
 }

@@ -35,6 +35,9 @@
     "validate:migrations": "bun run scripts/validate-migrations.ts",
     "check:migration-checksums": "bun run scripts/check-migration-checksums.ts",
     "validate:search-schema": "bun run scripts/validate-search-schema.ts",
+    "openapi:generate": "bun run scripts/openapi/generate.ts",
+    "openapi:validate": "bun run scripts/openapi/validate.ts",
+    "openapi:check": "bun run scripts/openapi/check-drift.ts",
     "db:seed": "bun run database/seed.ts"
   },
   "dependencies": {
