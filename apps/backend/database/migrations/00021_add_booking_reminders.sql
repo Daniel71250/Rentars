@@ -74,4 +74,3 @@ CREATE INDEX IF NOT EXISTS idx_booking_reminders_idempotency_key
 -- Lookup by reminder type and schedule version for superseding old schedules.
 CREATE INDEX IF NOT EXISTS idx_booking_reminders_type_version
   ON booking_reminders (booking_id, reminder_type, schedule_version);
-</｜｜DSML｜｜ parameter>

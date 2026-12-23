@@ -13,6 +13,7 @@ import healthRoutes from './health.routes.js';
 import readinessRoutes from './readiness.routes.js';
 import hostRoutes from './host.routes.js';
 import locationRoutes from './location.routes.js';
+import messageRoutes from './message.routes.js';
 import notificationRoutes from './notification.routes.js';
 import paymentRoutes from './payment.routes.js';
 import probeRoutes from './probe.routes.js';
