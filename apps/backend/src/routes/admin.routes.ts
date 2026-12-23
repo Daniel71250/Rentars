@@ -50,7 +50,10 @@ import {
   listDisputes,
   getDisputeEvidence,
   getDisputeTimeline,
+  assignDisputeReviewerHandler,
+  recordDisputeDecisionHandler,
   resolveDispute,
+  reopenDisputeHandler,
   // Dashboard
   getDashboard,
   // Audit logs
@@ -75,7 +78,7 @@ router.get('/dashboard', requireScope('admin:dashboard:read'), getDashboard);
 // ── User management ───────────────────────────────────────────────────────────
 // Scope: admin:users:read      → admin, moderator, support
 // Scope: admin:users:suspend   → admin only (HIGH-RISK — dual approval required)
-// Scope: admin:users:activate  → admin, moderator
+// Scope: admin:users:activate  → admin only (restoration mirrors suspension, #1173)
 router.get('/users', requireScope('admin:users:read'), listUsers);
 router.get('/users/:id', requireScope('admin:users:read'), getUserDetail);
 router.post('/users/:id/suspend', requireScope('admin:users:suspend'), suspendUser);
@@ -96,12 +99,12 @@ router.get(
   requireScope('admin:properties:read'),
   listPropertyModerationQueue,
 );
-// POST /api/v1/admin/properties/bulk-moderate — version-guarded bulk status changes (#979)
+// POST /api/v1/admin/properties/bulk-moderate — version-guarded bulk status changes (#979, #1174)
 // Requires explicit selection, per-item expected versions, a reason, and per-item results.
-// Scope: admin:properties:suspend (HIGH-RISK — dual approval required)
+// Scope: admin:properties:bulk_moderate → admin, moderator
 router.post(
   '/properties/bulk-moderate',
-  requireScope('admin:properties:suspend'),
+  requireScope('admin:properties:bulk_moderate'),
   bulkModerateProperties,
 );
 router.post('/properties/:id/suspend', requireScope('admin:properties:suspend'), suspendProperty);
@@ -124,16 +127,47 @@ router.get(
   getEscrowReconciliationHandler,
 );
 
-// ── Disputes ──────────────────────────────────────────────────────────────────
+// ── Disputes (#1175) ──────────────────────────────────────────────────────────
 // Scope: admin:disputes:read    → admin, moderator, support, finance
+// Scope: admin:disputes:evidence → admin, moderator (evidence is admin-only)
 // Scope: admin:disputes:resolve → admin, moderator (HIGH-RISK — dual approval required)
+//
+// Administration is staged so each step is auditable on its own:
+//   GET  /disputes                     list disputes with decision vs settlement state
+//   GET  /disputes/:id/timeline        full decision/status dossier (admin-only)
+//   GET  /disputes/:id/evidence        evidence attachments (admin-only, audited)
+//   POST /disputes/:id/assign          assign the responsible reviewer
+//   POST /disputes/:id/decision        record the decision — no funds move
+//   POST /disputes/:id/resolve         decision + settlement attempt (verified separately)
+//   POST /disputes/:id/reopen          reopen when settlement is not verified
 router.get('/disputes', requireScope('admin:disputes:read'), listDisputes);
 // Evidence access is restricted to authorized administrators (#980).
-router.get('/disputes/:id/evidence', requireScope('admin:disputes:read'), getDisputeEvidence);
+router.get('/disputes/:id/evidence', requireScope('admin:disputes:evidence'), getDisputeEvidence);
 // Auditable decision/status timeline for a dispute (#980).
 router.get('/disputes/:id/timeline', requireScope('admin:disputes:read'), getDisputeTimeline);
-// Resolution uses the explicit decision payload (evidence, reviewer, decision, payment consequence).
+// Evidence access is restricted to authorized administrators (#1175/#980).
+router.get(
+  '/disputes/:id/evidence',
+  requireScope('admin:disputes:evidence'),
+  getDisputeEvidence,
+);
+router.post(
+  '/disputes/:id/assign',
+  requireScope('admin:disputes:resolve'),
+  assignDisputeReviewerHandler,
+);
+// Decision recording is separated from refund/release completion (#1175).
+router.post(
+  '/disputes/:id/decision',
+  requireScope('admin:disputes:resolve'),
+  recordDisputeDecisionHandler,
+);
 router.post('/disputes/:id/resolve', requireScope('admin:disputes:resolve'), resolveDispute);
+router.post(
+  '/disputes/:id/reopen',
+  requireScope('admin:disputes:resolve'),
+  reopenDisputeHandler,
+);
 
 // ── Rate-limit summary ────────────────────────────────────────────────────────
 // Scope: admin:ratelimits:read → admin, support

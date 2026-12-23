@@ -30,7 +30,9 @@ import type { NextFunction, Request, Response } from 'express';
 import { RateLimiterMemory, RateLimiterRedis, RateLimiterRes } from 'rate-limiter-flexible';
 import { structuredLog } from './logging.middleware.js';
 import { hashIdentity } from './rateLimiter.js';
-import { getClientIp } from './trustProxy.js';
+import { getClientIp } from '@/utils/trustProxy.js';
+import { sendError } from '@/utils/apiError.js';
+import { reportLimiterHealth } from '@/services/limiterHealth.service.js';
 
 export interface Limiter {
   consume(key: string): Promise<RateLimiterRes>;
@@ -112,20 +114,37 @@ function makeBucket(
   };
 }
 
-async function consume(bucket: Bucket, key: string, failClosed: boolean): Promise<Outcome> {
+async function consume(
+  bucket: Bucket,
+  key: string,
+  failClosed: boolean,
+  scope: string
+): Promise<Outcome> {
   try {
-    return { status: 'allowed', res: await bucket.primary.consume(key) };
+    const res = await bucket.primary.consume(key);
+    reportLimiterHealth(scope, 'ok');
+    return { status: 'allowed', res };
   } catch (err) {
     // rate-limiter-flexible rejects with RateLimiterRes when the limit is hit,
     // and with an Error when the store itself fails. Those must not be confused.
-    if (err instanceof RateLimiterRes) return { status: 'limited', res: err };
+    if (err instanceof RateLimiterRes) {
+      reportLimiterHealth(scope, 'ok');
+      return { status: 'limited', res: err };
+    }
+    reportLimiterHealth(scope, 'degraded', err);
     if (failClosed) return { status: 'unavailable', error: err };
   }
 
   try {
-    return { status: 'allowed', res: await bucket.fallback.consume(key) };
+    const res = await bucket.fallback.consume(key);
+    reportLimiterHealth(`${scope}:fallback`, 'ok');
+    return { status: 'allowed', res };
   } catch (err) {
-    if (err instanceof RateLimiterRes) return { status: 'limited', res: err };
+    if (err instanceof RateLimiterRes) {
+      reportLimiterHealth(`${scope}:fallback`, 'ok');
+      return { status: 'limited', res: err };
+    }
+    reportLimiterHealth(`${scope}:fallback`, 'degraded', err);
     return { status: 'unavailable', error: err };
   }
 }
@@ -182,7 +201,12 @@ export function createAuthRouteLimiter(
     let ipResult: RateLimiterRes | undefined;
 
     for (const check of checks) {
-      const outcome = await consume(check.bucket, check.key, failClosed);
+      const outcome = await consume(
+        check.bucket,
+        check.key,
+        failClosed,
+        `auth:${options.name}:${check.scope}`
+      );
 
       if (outcome.status === 'unavailable') {
         structuredLog({
@@ -193,11 +217,12 @@ export function createAuthRouteLimiter(
           failClosed,
           error: outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
         });
-        res.status(503).json({
-          error: {
-            code: 'RATE_LIMIT_UNAVAILABLE',
-            message: 'Request could not be verified right now. Please try again shortly.',
-          },
+        res.setHeader('Retry-After', '5');
+        sendError(req, res, {
+          status: 503,
+          code: 'RATE_LIMIT_UNAVAILABLE',
+          message: 'Request could not be verified right now. Please try again shortly.',
+          retryable: true,
         });
         return;
       }
@@ -218,12 +243,12 @@ export function createAuthRouteLimiter(
           // Metrics must never change the response.
         }
 
-        res.status(429).json({
-          error: {
-            code: 'RATE_LIMIT_EXCEEDED',
-            message: 'Too many attempts. Please wait before trying again.',
-            details: { retryAfter: retryAfterSeconds },
-          },
+        sendError(req, res, {
+          status: 429,
+          code: 'RATE_LIMIT_EXCEEDED',
+          message: 'Too many attempts. Please wait before trying again.',
+          details: { retryAfter: retryAfterSeconds },
+          retryable: true,
         });
         return;
       }

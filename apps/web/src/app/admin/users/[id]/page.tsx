@@ -1,10 +1,11 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { UserModerationPanel } from '@/components/admin/UserModerationPanel';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
 
@@ -26,6 +27,8 @@ interface UserDetail {
     status: string;
     created_at: string;
     email_verified: boolean;
+    suspended_at?: string | null;
+    suspension_reason?: string | null;
   };
   bookings: Booking[];
 }
@@ -36,9 +39,9 @@ export default function AdminUserDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
+  const loadDetail = useCallback(() => {
     const token = localStorage.getItem('token');
-    fetch(`${API_URL}/api/v1/admin/users/${id}`, {
+    return fetch(`${API_URL}/api/v1/admin/users/${id}`, {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((r) => r.json())
@@ -47,8 +50,24 @@ export default function AdminUserDetailPage() {
       .finally(() => setLoading(false));
   }, [id]);
 
-  if (loading) return <p className="text-gray-500">Loading...</p>;
-  if (error) return <p className="text-red-500">{error}</p>;
+  useEffect(() => {
+    loadDetail();
+  }, [loadDetail]);
+
+  if (loading) {
+    return (
+      <p role="status" aria-live="polite" className="text-gray-500">
+        Loading user details…
+      </p>
+    );
+  }
+  if (error) {
+    return (
+      <p role="alert" className="text-red-500">
+        {error}
+      </p>
+    );
+  }
   if (!detail) return null;
 
   const { user, bookings } = detail;
@@ -56,7 +75,10 @@ export default function AdminUserDetailPage() {
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-3">
-        <Link href="/admin/users" className="text-blue-600 hover:underline text-sm">
+        <Link
+          href="/admin/users"
+          className="text-blue-600 hover:underline text-sm rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
+        >
           ← Users
         </Link>
         <h1 className="text-2xl font-bold text-gray-900">{user.email}</h1>
@@ -78,19 +100,36 @@ export default function AdminUserDetailPage() {
         </CardContent>
       </Card>
 
+      <UserModerationPanel
+        userId={user.id}
+        status={user.status ?? 'active'}
+        suspendedAt={user.suspended_at}
+        suspensionReason={user.suspension_reason}
+        onChanged={loadDetail}
+      />
+
       <section aria-labelledby="booking-history-title">
         <h2 id="booking-history-title" className="text-lg font-semibold text-gray-900 mb-3">
           Booking History
         </h2>
-        <div className="bg-white rounded-lg border border-gray-200 overflow-hidden">
+        <div
+          className="bg-white rounded-lg border border-gray-200 overflow-x-auto"
+          role="region"
+          aria-labelledby="booking-history-title"
+          tabIndex={0}
+        >
           <table className="w-full text-sm">
+            <caption className="sr-only">
+              Booking history for {user.email}, {bookings.length} booking
+              {bookings.length === 1 ? '' : 's'}
+            </caption>
             <thead className="bg-gray-50 border-b border-gray-200">
               <tr>
-                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">ID</th>
-                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Status</th>
-                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Check-in</th>
-                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Check-out</th>
-                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Total</th>
+                <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">ID</th>
+                <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Status</th>
+                <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Check-in</th>
+                <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Check-out</th>
+                <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Total</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
