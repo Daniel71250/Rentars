@@ -54,6 +54,7 @@ import {
   deleteNotifications,
   deleteNotification,
   getNotificationsCursor,
+  evaluateNotificationPreference,
 } from '../../src/services/notification.service.js';
 import { decodeCursor } from '../../src/utils/cursor.js';
 
@@ -109,6 +110,67 @@ describe('notification.service', () => {
       const result = await createNotification('u1', 'dispute_initiated', {});
       expect(result.success).toBe(true);
       expect(result.data?.type).toBe('dispute_initiated');
+    });
+  });
+
+  describe('canonical notification preference evaluation', () => {
+    const enabledPreferences = {
+      user_id: 'u1',
+      email_notifications: true,
+      push_notifications: true,
+      notification_types: { booking_reminder: true },
+    };
+
+    it('applies optional type preferences consistently across channels', () => {
+      for (const channel of ['in_app', 'email', 'push'] as const) {
+        expect(
+          evaluateNotificationPreference(enabledPreferences, 'booking_reminder', channel).allowed,
+        ).toBe(true);
+
+        const disabled = {
+          ...enabledPreferences,
+          email_notifications: channel !== 'email',
+          push_notifications: channel !== 'push',
+          notification_types: { booking_reminder: false },
+        };
+        expect(
+          evaluateNotificationPreference(disabled, 'booking_reminder', channel).allowed,
+        ).toBe(false);
+      }
+    });
+
+    it('treats required transactional notices as required on every channel', () => {
+      const disabled = {
+        ...enabledPreferences,
+        email_notifications: false,
+        push_notifications: false,
+        notification_types: { booking_confirmed: false },
+      };
+      for (const channel of ['in_app', 'email', 'push'] as const) {
+        expect(evaluateNotificationPreference(disabled, 'booking_confirmed', channel)).toEqual({
+          allowed: true,
+          reason: 'required',
+          required: true,
+        });
+      }
+    });
+
+    it('uses the latest saved preferences instead of event creation preferences', () => {
+      const atCreation = {
+        ...enabledPreferences,
+        notification_types: { booking_reminder: true },
+      };
+      const atDelivery = {
+        ...enabledPreferences,
+        notification_types: { booking_reminder: false },
+      };
+
+      expect(
+        evaluateNotificationPreference(atCreation, 'booking_reminder', 'in_app').allowed,
+      ).toBe(true);
+      expect(
+        evaluateNotificationPreference(atDelivery, 'booking_reminder', 'in_app').allowed,
+      ).toBe(false);
     });
   });
 

@@ -1219,8 +1219,8 @@ export async function reportMessage(
  * recorded in the audit log. Non-reviewers receive a generic not-found error.
  */
 export async function getReportedMessageEvidence(
-  reportId: string,
   reviewerId: string,
+  reportId: string,
 ): Promise<ServiceResponse<MessageReportEvidence>> {
   const { getUserRole } = await import('./userModeration.service.js');
   const role = await getUserRole(reviewerId);

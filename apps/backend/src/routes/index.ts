@@ -25,6 +25,7 @@ import policyRoutes from './policy.routes.js';
 import privacyRoutes from './privacy.routes.js';
 import supportRoutes from './support.routes.js';
 import stellarRoutes from './stellar.routes.js';
+import messageRoutes from './message.routes.js';
 
 /**
  * Metadata describing how a route module is mounted.

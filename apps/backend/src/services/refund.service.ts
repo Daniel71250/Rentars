@@ -1008,6 +1008,126 @@ export async function getRefundStatus(
   return { success: true, data: toRefundLifecycleView(request) };
 }
 
+/** Payment-controller compatible refund status shape (#1146/#953). */
+export interface BookingRefundStatus {
+  refunds: Array<{
+    id: string;
+    status: string;
+    requested_amount_stroops: number;
+    final_amount_stroops: number | null;
+    currency: string;
+    policy_version: string | null;
+    requested_at: string;
+    updated_at: string;
+    provider_transaction_id: string | null;
+    provider_status: string | null;
+    failure_reason: string | null;
+  }>;
+  currentStatus: string;
+  terminal: boolean;
+}
+
+export async function getRefundStatusForBooking(
+  bookingId: string,
+): Promise<BookingRefundStatus> {
+  const { data, error } = await supabase
+    .from('refund_requests')
+    .select('*')
+    .eq('booking_id', bookingId)
+    .order('created_at', { ascending: false });
+  if (error) throw new Error(error.message);
+
+  const refunds = (data ?? []).map((row: any) => {
+    const requestedAmount = Number(row.refund_amount ?? row.requested_amount ?? 0);
+    const finalAmount = row.final_amount === null || row.final_amount === undefined
+      ? null
+      : Number(row.final_amount);
+    return {
+      id: String(row.id),
+      status: String(row.status),
+      requested_amount_stroops: Math.round(requestedAmount * 10_000_000),
+      final_amount_stroops: finalAmount === null ? null : Math.round(finalAmount * 10_000_000),
+      currency: String(row.currency ?? 'USDC'),
+      policy_version: row.policy_version ?? row.booking_policy_version ?? null,
+      requested_at: row.created_at ?? row.requested_at,
+      updated_at: row.updated_at,
+      provider_transaction_id: row.tx_hash ?? row.provider_transaction_id ?? row.provider_ref ?? null,
+      provider_status: row.status ?? row.provider_status ?? null,
+      failure_reason: row.error_message ?? row.failure_message ?? null,
+    };
+  });
+  const latest = refunds[0];
+  const currentStatus = latest?.status ?? 'none';
+  return {
+    refunds,
+    currentStatus,
+    terminal: currentStatus === 'confirmed' || currentStatus === 'completed',
+  };
+}
+
+export async function getRefundableBalance(
+  bookingId: string,
+): Promise<{ remainingStroops: number; currency: string }> {
+  const { data: booking } = await supabase
+    .from('bookings')
+    .select('total_price')
+    .eq('id', bookingId)
+    .maybeSingle();
+  const fallback = Number((booking as { total_price?: number } | null)?.total_price ?? 0);
+  const captured = await resolveCapturedAmount(bookingId, fallback);
+  const remaining = await computeRemainingRefundableBalance(bookingId, captured);
+  return {
+    remainingStroops: Math.round(remaining * 10_000_000),
+    currency: 'USDC',
+  };
+}
+
+export async function requestRefund(params: {
+  bookingId: string;
+  requestedBy: string;
+  reason?: string;
+  correlationId?: string;
+}): Promise<{
+  refundId: string;
+  status: RefundStatus;
+  amountStroops: number;
+  currency: string;
+  policyVersion: string | null;
+}> {
+  const { data: booking, error } = await supabase
+    .from('bookings')
+    .select('tenant_id, check_in, escrow_id, properties(owner_id)')
+    .eq('id', params.bookingId)
+    .single();
+  if (error || !booking) throw new Error('Booking not found');
+  const row = booking as {
+    tenant_id: string;
+    check_in: string;
+    escrow_id: string | null;
+    properties?: { owner_id: string } | null;
+  };
+  const hostId = row.properties?.owner_id;
+  if (!hostId) throw new Error('Booking host not found');
+
+  const result = await createRefundRequest({
+    bookingId: params.bookingId,
+    tenantId: row.tenant_id,
+    hostId,
+    cancelledAt: new Date(),
+    destinationEscrowId: row.escrow_id ?? undefined,
+    correlationId: params.correlationId,
+  });
+  if (!result.success || !result.data) throw new Error(result.error ?? 'Refund request failed');
+  const refund = result.data;
+  return {
+    refundId: refund.id,
+    status: refund.status,
+    amountStroops: Math.round(refund.refund_amount * 10_000_000),
+    currency: refund.currency,
+    policyVersion: refund.policy_version,
+  };
+}
+
 /**
  * Build the user-facing lifecycle view from a persisted refund request.
  */

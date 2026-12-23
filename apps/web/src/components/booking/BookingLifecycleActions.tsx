@@ -26,6 +26,17 @@ interface RefundPreview {
   hoursUntilCheckIn: number;
 }
 
+interface RefundLifecycleStatus {
+  currentStatus: string;
+  terminal: boolean;
+  refunds: Array<{
+    refundId: string;
+    status: string;
+    requestedAmountStroops: string;
+    finalAmountStroops: string | null;
+  }>;
+}
+
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
 
 /**
@@ -45,6 +56,30 @@ export default function BookingLifecycleActions({ booking, onBookingUpdated }: P
   const [refundPreview, setRefundPreview] = useState<RefundPreview | null>(null);
   const [refundPreviewLoading, setRefundPreviewLoading] = useState(false);
   const [refundPreviewError, setRefundPreviewError] = useState<string | null>(null);
+  const [refundStatus, setRefundStatus] = useState<RefundLifecycleStatus | null>(null);
+  const [refundStatusError, setRefundStatusError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+    fetch(`${API_BASE}/api/v1/payments/booking/${booking.id}/refund/status`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+      .then(async (response) => {
+        if (response.status === 404) return null;
+        if (!response.ok) throw new Error('Failed to load refund status');
+        return response.json() as Promise<RefundLifecycleStatus>;
+      })
+      .then((data) => {
+        if (!cancelled) setRefundStatus(data);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setRefundStatusError(error instanceof Error ? error.message : 'Failed to load refund status');
+        }
+      });
+    return () => { cancelled = true; };
+  }, [booking.id]);
 
   // Presentation policy derived from server-loaded booking state. Backend
   // services remain authoritative for authorization (#947).
@@ -100,6 +135,23 @@ export default function BookingLifecycleActions({ booking, onBookingUpdated }: P
 
   return (
     <div className="space-y-4">
+      {refundStatus && refundStatus.refunds.length > 0 && (
+        <div className="rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-700">
+          <div className="font-medium">Refund status: {refundStatus.currentStatus}</div>
+          {refundStatus.refunds.map((refund) => (
+            <div key={refund.refundId} className="mt-1 text-gray-600 dark:text-gray-300">
+              {refund.status === 'confirmed' || refund.status === 'completed'
+                ? `Settled: ${(Number(refund.finalAmountStroops ?? refund.requestedAmountStroops) / 10_000_000).toFixed(2)} USDC`
+                : refund.status === 'failed'
+                  ? 'Refund failed; operations can retry or review it.'
+                  : 'Refund pending provider settlement.'}
+            </div>
+          ))}
+        </div>
+      )}
+      {refundStatusError && (
+        <p className="text-xs text-red-600" role="alert">{refundStatusError}</p>
+      )}
       {/* Error banner */}
       {actionError && (
         <div

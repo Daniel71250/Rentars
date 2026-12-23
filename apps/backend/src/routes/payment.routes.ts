@@ -67,6 +67,11 @@ router.get('/receipts/:receiptId/download', authenticate, bookingRateLimiter, do
 
 router.use(authenticate);
 
+// Booking-oriented refund lifecycle routes. The payment-id routes remain as
+// compatibility aliases and resolve their associated booking.
+router.get('/booking/:bookingId/refund/status', bookingRateLimiter, getRefundStatus);
+router.post('/booking/:bookingId/refund', bookingRateLimiter, requestRefund);
+
 /**
  * GET /api/v1/payments/quote?bookingId=...
  * Return the server-computed, signed amount quote required for payment.

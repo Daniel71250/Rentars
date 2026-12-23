@@ -12,7 +12,7 @@ import {
 } from '../metrics/index.js';
 
 /** Delivery channels tracked by the notification workflow metric. */
-type NotificationChannel = 'in_app' | 'email' | 'push';
+export type NotificationChannel = 'in_app' | 'email' | 'push';
 /** Bounded outcome vocabulary for notification delivery events. */
 type NotificationOutcome = 'enqueued' | 'sent' | 'failed' | 'suppressed';
 
@@ -295,6 +295,67 @@ export interface NotificationPreferences {
   updated_at?: string;
 }
 
+/**
+ * Transactional and operational notices that users cannot disable.
+ * Optional alerts are controlled by notification_types and channel masters.
+ */
+export const REQUIRED_NOTIFICATION_TYPES: ReadonlyArray<NotificationType> = [
+  'booking_created',
+  'booking_confirmed',
+  'booking_cancelled',
+  'booking_completed',
+  'booking_expired',
+  'booking_modification_requested',
+  'booking_modification_accepted',
+  'booking_modification_declined',
+  'payment_received',
+  'dispute_initiated',
+  'dispute_under_review',
+  'dispute_decision_recorded',
+  'dispute_settlement_pending',
+  'dispute_settlement_completed',
+  'dispute_settlement_failed',
+  'system_alert',
+] as const;
+
+export type NotificationPreferenceDecisionReason =
+  | 'required'
+  | 'channel_disabled'
+  | 'type_disabled'
+  | 'enabled';
+
+export interface NotificationPreferenceDecision {
+  allowed: boolean;
+  reason: NotificationPreferenceDecisionReason;
+  required: boolean;
+}
+
+/**
+ * Canonical dispatch-time preference evaluation. Mandatory types override
+ * optional type and channel preferences; optional types require both the
+ * channel master and the per-type setting (where present).
+ */
+export function evaluateNotificationPreference(
+  preferences: NotificationPreferences | null | undefined,
+  type: NotificationType,
+  channel: NotificationChannel,
+): NotificationPreferenceDecision {
+  const required = (REQUIRED_NOTIFICATION_TYPES as readonly NotificationType[]).includes(type);
+  if (required) return { allowed: true, reason: 'required', required: true };
+  if (!preferences) return { allowed: true, reason: 'enabled', required: false };
+
+  if (channel === 'email' && !preferences.email_notifications) {
+    return { allowed: false, reason: 'channel_disabled', required: false };
+  }
+  if (channel === 'push' && !preferences.push_notifications) {
+    return { allowed: false, reason: 'channel_disabled', required: false };
+  }
+  if (preferences.notification_types[type] === false) {
+    return { allowed: false, reason: 'type_disabled', required: false };
+  }
+  return { allowed: true, reason: 'enabled', required: false };
+}
+
 export interface ScheduledNotification {
   userId: string;
   type: NotificationType;
@@ -448,6 +509,9 @@ export async function createNotification(
 ): Promise<ServiceResponse<Notification>> {
   if (!VALID_NOTIFICATION_TYPES.includes(type)) {
     return { success: false, error: `Unknown notification type: ${type}` };
+  }
+  if (!(await shouldSendInApp(userId, type))) {
+    return { success: false, error: 'Notification suppressed by user preferences' };
   }
 
   const category = categoryForType(type);
@@ -1224,28 +1288,26 @@ export async function updatePreferences(
 
 async function shouldSendEmail(userId: string, type: NotificationType): Promise<boolean> {
   const prefsResult = await getPreferences(userId);
-  if (!prefsResult.success || !prefsResult.data) return true;
-  const prefs = prefsResult.data;
-  if (!prefs.email_notifications) return false;
-  const typeEnabled = prefs.notification_types[type];
-  return typeEnabled !== false;
+  if (!prefsResult.success || !prefsResult.data) {
+    return evaluateNotificationPreference(undefined, type, 'email').allowed;
+  }
+  return evaluateNotificationPreference(prefsResult.data, type, 'email').allowed;
 }
 
 async function shouldSendPush(userId: string, type: NotificationType): Promise<boolean> {
   const prefsResult = await getPreferences(userId);
-  if (!prefsResult.success || !prefsResult.data) return true;
-  const prefs = prefsResult.data;
-  if (!prefs.push_notifications) return false;
-  const typeEnabled = prefs.notification_types[type];
-  return typeEnabled !== false;
+  if (!prefsResult.success || !prefsResult.data) {
+    return evaluateNotificationPreference(undefined, type, 'push').allowed;
+  }
+  return evaluateNotificationPreference(prefsResult.data, type, 'push').allowed;
 }
 
 export async function shouldSendInApp(userId: string, type: NotificationType): Promise<boolean> {
   const prefsResult = await getPreferences(userId);
-  if (!prefsResult.success || !prefsResult.data) return true;
-  const prefs = prefsResult.data;
-  const typeEnabled = prefs.notification_types[type];
-  return typeEnabled !== false;
+  if (!prefsResult.success || !prefsResult.data) {
+    return evaluateNotificationPreference(undefined, type, 'in_app').allowed;
+  }
+  return evaluateNotificationPreference(prefsResult.data, type, 'in_app').allowed;
 }
 
 export async function createNotificationWithEmail(
@@ -1253,7 +1315,7 @@ export async function createNotificationWithEmail(
   type: NotificationType,
   data: Record<string, unknown>,
   options?: CreateNotificationOptions,
-): Promise<ServiceResponse<Notification>> {
+): Promise<ServiceResponse<Notification | null>> {
   // Message notifications carry a stable message ID for realtime dedup.
   // Delivering (or emailing) a notification never marks the message read.
   const normalizedOptions: CreateNotificationOptions | undefined =
@@ -1268,8 +1330,11 @@ export async function createNotificationWithEmail(
         }
       : options;
 
-  const result = await createNotification(userId, type, data, normalizedOptions);
-  if (!result.success) return result;
+  let notification: Notification | null = null;
+  if (await shouldSendInApp(userId, type)) {
+    const result = await createNotification(userId, type, data, normalizedOptions);
+    if (result.success) notification = result.data;
+  }
 
   const sendEmail = await shouldSendEmail(userId, type);
   if (sendEmail && data.userEmail) {
@@ -1290,21 +1355,23 @@ export async function createNotificationWithEmail(
     // Enqueue a durable delivery attempt instead of sending inline so
     // transient provider errors are retried without duplicating the
     // notification. Dedupe on the notification id so retries are idempotent.
-    const dedupeKey = `email:${result.data.id}`;
+    const dedupeKey = notification
+      ? `email:${notification.id}`
+      : `email:${type}:${normalizedOptions?.eventId ?? String(data.booking_id ?? data.messageId ?? userId)}`;
     const attemptResult = await enqueueDeliveryAttempt(
       userId,
       'email',
       type,
       emailData,
       dedupeKey,
-      result.data.id,
+      notification?.id ?? null,
     );
     if (!attemptResult.success) {
       recordNotificationEvent('email', 'failed');
     }
   }
 
-  return result;
+  return { success: true, data: notification };
 }
 
 export async function sendBatchedNotifications(
@@ -1354,22 +1421,24 @@ export async function createNotificationWithAllChannels(
         }
       : options;
 
-  const inAppResult = await createNotification(userId, type, data, normalizedOptions);
-  if (!inAppResult.success) {
-    return { success: false, error: inAppResult.error };
+  const inAppAllowed = await shouldSendInApp(userId, type);
+  let notificationId: string | undefined;
+  if (inAppAllowed) {
+    const inAppResult = await createNotification(userId, type, data, normalizedOptions);
+    if (inAppResult.success) {
+      notificationId = inAppResult.data.id;
+      await enqueueDeliveryAttempt(
+        userId,
+        'in_app',
+        type,
+        data,
+        `in_app:${notificationId}`,
+        notificationId,
+      );
+    }
   }
 
-  const notificationId = inAppResult.data.id;
-
-  // Durable in-app delivery attempt (deduped on the notification id).
-  await enqueueDeliveryAttempt(
-    userId,
-    'in_app',
-    type,
-    data,
-    `in_app:${notificationId}`,
-    notificationId,
-  );
+  const fallbackDedupe = `${type}:${normalizedOptions?.eventId ?? String(data.booking_id ?? data.messageId ?? userId)}`;
 
   const emailShouldSend = await shouldSendEmail(userId, type);
   if (emailShouldSend && data.userEmail) {
@@ -1387,8 +1456,8 @@ export async function createNotificationWithAllChannels(
       'email',
       type,
       emailData,
-      `email:${notificationId}`,
-      notificationId,
+      notificationId ? `email:${notificationId}` : `email:${fallbackDedupe}`,
+      notificationId ?? null,
     );
   }
 
@@ -1399,8 +1468,8 @@ export async function createNotificationWithAllChannels(
       'push',
       type,
       data,
-      `push:${notificationId}`,
-      notificationId,
+      notificationId ? `push:${notificationId}` : `push:${fallbackDedupe}`,
+      notificationId ?? null,
     );
   }
 

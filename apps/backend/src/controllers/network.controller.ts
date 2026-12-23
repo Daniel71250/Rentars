@@ -33,7 +33,7 @@ import {
  */
 export function getNetworkIdentity(_req: Request, res: Response): void {
   res.json({
-    network: STELLAR_NETWORK,
+    network: STELLAR_NETWORK === 'local' ? 'testnet' : STELLAR_NETWORK,
     passphrase: NETWORK_PASSPHRASE,
     rpcUrl: STELLAR_RPC_URL,
   });
@@ -49,5 +49,6 @@ export function getNetworkIdentity(_req: Request, res: Response): void {
  *   style.
  */
 export function isNetworkMatch(clientNetwork: string): boolean {
-  return clientNetwork === STELLAR_NETWORK;
+  const backendNetwork = STELLAR_NETWORK === 'local' ? 'testnet' : STELLAR_NETWORK;
+  return clientNetwork === backendNetwork;
 }
