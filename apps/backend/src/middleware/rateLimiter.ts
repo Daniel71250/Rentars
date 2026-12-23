@@ -5,7 +5,7 @@ import { redisClient } from '@/config/redis.js';
 import { loggingService } from '@/services/logging.service.js';
 import { rateLimitStore } from '@/services/rateLimitStore.service.js';
 import { rateLimitMetrics } from '@/services/rateLimitMetrics.service.js';
-import { redisKeys } from '@/config/redisKeys.js';
+import { redisKey } from '@/config/redisKeys.js';
 import { getClientIp } from '@/utils/trustProxy.js';
 import { redisDegradation } from '@/services/redisDegradation.service.js';
 
@@ -33,6 +33,11 @@ export type EndpointClass =
   | 'messageReport'
   | 'expensive'
   | 'report'
+  | 'review'
+  | 'flag'
+  | 'response'
+  | 'follow'
+  | 'clientError'
   | 'general';
 
 export interface RateLimitPolicy {
@@ -79,10 +84,6 @@ export const DEFAULT_POLICIES: Record<EndpointClass, { user: RateLimitPolicy; ip
     user: { endpoint: 'report', identity: 'user', points: 10, durationSeconds: 300 },
     ip: { endpoint: 'report', identity: 'ip', points: 3, durationSeconds: 300 },
   },
-  general: {
-    user: { endpoint: 'general', identity: 'user', points: 300, durationSeconds: 60 },
-    ip: { endpoint: 'general', identity: 'ip', points: 100, durationSeconds: 60 },
-  },
   review: {
     user: { endpoint: 'review', identity: 'user', points: 10, durationSeconds: 60 },
     ip: { endpoint: 'review', identity: 'ip', points: 3, durationSeconds: 60 },
@@ -98,6 +99,17 @@ export const DEFAULT_POLICIES: Record<EndpointClass, { user: RateLimitPolicy; ip
   follow: {
     user: { endpoint: 'follow', identity: 'user', points: 30, durationSeconds: 60 },
     ip: { endpoint: 'follow', identity: 'ip', points: 10, durationSeconds: 60 },
+  },
+  // Browser-reported client errors: unauthenticated beacon traffic, so the IP
+  // budget is what bounds abuse while the user budget keeps a signed-in
+  // session from being throttled by a chatty page.
+  clientError: {
+    user: { endpoint: 'clientError', identity: 'user', points: 60, durationSeconds: 60 },
+    ip: { endpoint: 'clientError', identity: 'ip', points: 20, durationSeconds: 60 },
+  },
+  general: {
+    user: { endpoint: 'general', identity: 'user', points: 300, durationSeconds: 60 },
+    ip: { endpoint: 'general', identity: 'ip', points: 100, durationSeconds: 60 },
   },
 };
 
@@ -154,11 +166,11 @@ function buildRedisLimiter(
 
 /**
  * Build a limiter for a policy. Redis key namespacing is centralized in
- * `redisKeys.rateLimit` so every instance (and every endpoint class) shares
+ * `redisKeys.redisKey` so every instance (and every endpoint class) shares
  * the same key layout across the fleet.
  */
 function buildLimiter(policy: RateLimitPolicy): Limiter {
-  const keyPrefix = redisKeys.rateLimit(policy.endpoint, policy.identity);
+  const keyPrefix = endpointKeyPrefix(policy.endpoint, policy.identity);
   if (useRedis) {
     return buildRedisLimiter(keyPrefix, policy.points, policy.durationSeconds);
   }
@@ -352,16 +364,21 @@ async function handleRejection(
   const hashedIdentity = hashIdentity(rawIdentity);
   const storeKey = `abuse:${scope}:${hashedIdentity}`;
 
-  await rateLimitStore.record({
-    route: req.path,
-    method: req.method,
-    scope,
-    hashedIdentity,
-    timestamp: Date.now(),
-  });
+  try {
+    await rateLimitStore.record({
+      route: req.path,
+      method: req.method,
+      scope,
+      hashedIdentity,
+      timestamp: Date.now(),
+    });
 
-  // Track abuse metrics
-  await rateLimitMetrics.recordEvent(req.path, req.method, scope, hashedIdentity);
+    // Track abuse metrics
+    await rateLimitMetrics.recordEvent(req.path, req.method, scope, hashedIdentity);
+  } catch {
+    // Abuse bookkeeping is best-effort — a metrics/store outage must never
+    // turn a rate-limited response into a 500.
+  }
 
   // Calculate progressive delay
   const progressiveDelay = await getProgressiveDelay(storeKey);
@@ -391,6 +408,22 @@ async function handleRejection(
   });
 }
 
+/**
+ * Build a rate-limiter middleware from an endpoint class's default policies.
+ *
+ * Both the user- and the IP-scoped budgets for the endpoint are installed;
+ * each request consumes exactly the budget that matches its resolved
+ * identity, so anonymous and authenticated traffic never share a counter.
+ *
+ * @param endpoint - Endpoint class whose DEFAULT_POLICIES budgets apply.
+ * @param message  - 429 response message shown to the caller.
+ */
+export function createRateLimiter(
+  endpoint: EndpointClass,
+  message?: string,
+): (req: AuthRequest, res: Response, next: NextFunction) => void {
+  const userPolicy = DEFAULT_POLICIES[endpoint].user;
+  const ipPolicy = DEFAULT_POLICIES[endpoint].ip;
 export function createRateLimiter(
   endpoint: EndpointClass,
   overrides?: Partial<Record<IdentityClass, Partial<RateLimitPolicy>>>,
@@ -417,52 +450,52 @@ export function createRateLimiter(
   };
 }
 
+/** Alias used by route modules that pick a policy by endpoint class. */
+export const createEndpointRateLimiter = createRateLimiter;
+
 export const generalRateLimiter = createRateLimiter(
   'general',
-  undefined,
   'Too many requests, please try again later.',
 );
 
 export const authRateLimiter = createRateLimiter(
   'login',
-  undefined,
   'Too many authentication requests, please try again later.',
 );
 
 export const searchRateLimiter = createRateLimiter(
   'search',
-  undefined,
   'Too many search requests, please slow down.',
 );
 
 export const uploadRateLimiter = createRateLimiter(
   'upload',
-  undefined,
   'Too many upload requests, please try again later.',
 );
 
 export const bookingRateLimiter = createRateLimiter(
   'expensive',
-  undefined,
   'Too many booking requests, please try again later.',
 );
 
 export const blockchainRateLimiter = createRateLimiter(
   'expensive',
-  undefined,
   'Too many blockchain operations, please try again later.',
 );
 
 export const messageRateLimiter = createRateLimiter(
   'message',
-  undefined,
   'Too many messages sent, please slow down.',
 );
 
 export const reportRateLimiter = createRateLimiter(
   'report',
-  undefined,
   'Too many report submissions, please try again later.',
+);
+
+export const clientErrorRateLimiter = createRateLimiter(
+  'clientError',
+  'Too many error reports received, please try again later.',
 );
 
 /**
@@ -488,7 +521,7 @@ export function createReportTargetRateLimiter({
 }): (req: AuthRequest, res: Response, next: NextFunction) => void {
   const durationSeconds = Math.max(1, Math.ceil(windowMs / 1000));
   const targetHash = hashIdentity(`${targetType}:${targetId}`);
-  const namespacedPrefix = redisKeys.rateLimitCustom(`report:target:${targetType}:${targetHash}`);
+  const namespacedPrefix = customKeyPrefix(`report_target_${targetType}_${targetHash}`);
 
   const limiter: RateLimiterRedis | RateLimiterMemory = useRedis
     ? buildRedisLimiter(namespacedPrefix, max, durationSeconds)
@@ -550,7 +583,7 @@ export function createUserRateLimiter({
 
   // Namespace the custom limiter through the centralized key builder so it
   // shares the same layout as the built-in endpoint classes across instances.
-  const namespacedPrefix = redisKeys.rateLimitCustom(keyPrefix);
+  const namespacedPrefix = customKeyPrefix(keyPrefix);
 
   const limiter: RateLimiterRedis | RateLimiterMemory = useRedis
     ? buildRedisLimiter(namespacedPrefix, max, durationSeconds)

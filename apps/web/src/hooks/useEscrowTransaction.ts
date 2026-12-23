@@ -1,7 +1,6 @@
 'use client';
 
 import { useCallback, useState } from 'react';
-import * as StellarSdk from '@stellar/stellar-sdk';
 import { getNetworkPassphrase, STELLAR_NETWORKS, getExplorerUrl } from '@/lib/network-utils';
 import { signWithFreighter, FreighterError } from '@/lib/freighter-utils';
 import {
@@ -20,7 +19,21 @@ export interface EscrowTransactionResult {
   explorerUrl: string;
 }
 
+/**
+ * Load the Stellar SDK lazily and cache the module (#1199). Submission only
+ * happens after a wallet signature, so the SDK stays off initial routes.
+ */
+let stellarSdkPromise: Promise<typeof import('@stellar/stellar-sdk')> | null = null;
+
+async function loadStellarSdk(): Promise<typeof import('@stellar/stellar-sdk')> {
+  if (!stellarSdkPromise) {
+    stellarSdkPromise = import('@stellar/stellar-sdk');
+  }
+  return stellarSdkPromise;
+}
+
 async function submitXdrToHorizon(xdr: string, network: 'testnet' | 'mainnet') {
+  const StellarSdk = await loadStellarSdk();
   const passphrase = getNetworkPassphrase(network);
   const tx = StellarSdk.Transaction.fromXDR(xdr, passphrase);
   const client = new StellarSdk.Horizon.Server(
@@ -61,19 +74,20 @@ export function useEscrowTransaction(network: 'testnet' | 'mainnet' = 'testnet')
       setCanRetry(false);
 
       try {
-        const { xdr } =
-          type === 'fund'
-            ? buildEscrowFundingTransaction(
-                escrowId,
-                amount ?? '0',
-                tenantPublicKey ?? '',
-                network,
-              )
-            : buildEscrowReleaseTransaction(
-                escrowId,
-                ownerPublicKey ?? '',
-                network,
-              );
+        // Builders are async (lazy Stellar SDK); awaiting keeps both the
+        // mocked-sync and real-async shapes working.
+        const { xdr } = await (type === 'fund'
+          ? buildEscrowFundingTransaction(
+              escrowId,
+              amount ?? '0',
+              tenantPublicKey ?? '',
+              network,
+            )
+          : buildEscrowReleaseTransaction(
+              escrowId,
+              ownerPublicKey ?? '',
+              network,
+            ));
 
         // Sign via Freighter with timeout
         setStatus('waiting_signature');

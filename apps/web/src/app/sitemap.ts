@@ -11,7 +11,10 @@ function getSiteUrl() {
 // under that so the file never breaches the limit, even for large inventories.
 const MAX_ENTRIES = 45000;
 
-const STATIC_ROUTES = ['/', '/search', '/list', '/login', '/register'];
+// Only publicly indexable routes belong here. Auth pages (/login, /register)
+// are robots-disallowed, so listing them in the sitemap would send search
+// engines conflicting signals.
+const STATIC_ROUTES = ['/', '/search', '/list', '/terms', '/privacy'];
 
 type PropertyRow = {
   id: string;
@@ -23,6 +26,10 @@ type PropertyRow = {
 /**
  * Public, non-draft property rows from the backend.
  * Draft, deleted, and private listings are unpublished and must never be indexed.
+ *
+ * Rows without a canonical slug are skipped as well: their only public URL is a
+ * legacy UUID path that 301-redirects to the slug URL, so including them would
+ * publish duplicate sitemap entries pointing at the same canonical page.
  */
 export async function getPublicProperties(): Promise<PropertyRow[]> {
   const res = await fetch(`${API_URL}/api/v1/properties`, { cache: 'no-store' });
@@ -31,9 +38,16 @@ export async function getPublicProperties(): Promise<PropertyRow[]> {
   const data = (await res.json()) as unknown;
   if (!Array.isArray(data)) return [];
 
-  return (data as PropertyRow[]).filter(
-    (p) => p?.id && p.status === 'active',
-  );
+  const seenSlugs = new Set<string>();
+
+  return (data as PropertyRow[]).filter((p) => {
+    if (!p?.id || p.status !== 'active' || !p.slug) return false;
+    // Deduplicate slug collisions so a sitemap never lists the same canonical
+    // URL twice (search engines treat duplicates as noise, not extra coverage).
+    if (seenSlugs.has(p.slug)) return false;
+    seenSlugs.add(p.slug);
+    return true;
+  });
 }
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {

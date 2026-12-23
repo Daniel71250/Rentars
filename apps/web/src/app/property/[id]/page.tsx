@@ -14,7 +14,8 @@
  */
 
 import type { Metadata } from 'next';
-import { notFound, redirect } from 'next/navigation';
+import { notFound, permanentRedirect } from 'next/navigation';
+import { cache } from 'react';
 import PropertyDetail from '@/components/features/properties/PropertyDetail';
 import type { Property } from '@/types/property';
 
@@ -44,10 +45,35 @@ function getSiteUrl() {
 }
 
 /** Guarantees an absolute URL so social crawlers (which don't resolve relative paths) can fetch the image. */
-function toAbsoluteUrl(url: string | undefined, siteUrl: string): string | undefined {
+export function toAbsoluteUrl(url: string | undefined, siteUrl: string): string | undefined {
   if (!url) return undefined;
   if (/^https?:\/\//i.test(url)) return url;
   return `${siteUrl}${url.startsWith('/') ? '' : '/'}${url}`;
+}
+
+/**
+ * Absolute, crawler-fetchable image URLs for a property.
+ *
+ * Tolerates both canonical image objects (`{ url }`) and legacy plain-string
+ * rows so older API payloads and fixtures keep working. Always falls back to
+ * the static OG placeholder so crawlers never see an empty/relative image.
+ */
+export function propertyImageUrls(
+  property: { images?: Array<string | { url?: string }> | null },
+  siteUrl: string,
+): string[] {
+  const urls = (property.images ?? [])
+    .map((img) => (typeof img === 'string' ? img : img?.url))
+    .filter((u): u is string => typeof u === 'string' && u.length > 0)
+    .map((u) => toAbsoluteUrl(u, siteUrl))
+    .filter((u): u is string => typeof u === 'string');
+
+  return urls.length > 0 ? urls : [`${siteUrl}${FALLBACK_OG_IMAGE}`];
+}
+
+/** Listing is indexable only when it is published and not privacy-restricted. */
+function isIndexable(property: FullProperty): boolean {
+  return Boolean(property && property.status !== 'draft' && property.status !== 'deleted' && property.status !== 'private');
 }
 
 /** Strips markup and truncates on a word boundary so meta descriptions stay within crawler limits. */
@@ -91,8 +117,11 @@ type FullProperty = Property & {
  *  2. If that fails, try as a UUID (GET /api/v1/properties/:id).
  *
  * Returns null if neither lookup succeeds.
+ *
+ * Wrapped in React `cache` so generateMetadata and the page component share a
+ * single fetch per request instead of duplicating backend lookups.
  */
-async function resolveProperty(segment: string): Promise<FullProperty | null> {
+const resolveProperty = cache(async (segment: string): Promise<FullProperty | null> => {
   // Attempt slug lookup first
   const slugRes = await fetch(
     `${API_URL}/api/v1/properties/by-slug/${encodeURIComponent(segment)}`,
@@ -112,7 +141,7 @@ async function resolveProperty(segment: string): Promise<FullProperty | null> {
   }
 
   return null;
-}
+});
 
 // ─── Metadata ─────────────────────────────────────────────────────────────────
 
@@ -124,26 +153,29 @@ export async function generateMetadata({
   const property = await resolveProperty(params.id);
   const siteUrl  = getSiteUrl();
 
-  // Draft or deleted properties must not be indexed at all.
-  if (!property || property.status === 'draft' || property.status === 'deleted') {
-    return { title: 'Property — Rentars' };
+  // Draft, deleted, and private properties must never be indexed: emit a
+  // robots noindex directive and no canonical/OG signals at all.
+  if (!property || !isIndexable(property)) {
+    return {
+      title: 'Property — Rentars',
+      robots: { index: false, follow: false },
+    };
   }
 
   // Canonical URL always uses the slug when available
-  const canonicalSlug = property.slug ?? params.id;
+  const canonicalSlug = property.slug ?? property.id;
   const canonicalUrl  = `${siteUrl}/property/${canonicalSlug}`;
 
-  const title = property
-    ? `${property.title}${property.location ? ` in ${property.location}` : ''} — Rentars`
-    : 'Property — Rentars';
+  const title = `${property.title}${property.location ? ` in ${property.location}` : ''} — Rentars`;
 
   const rawDescription =
-    property?.description_full || property?.description || 'Book your stay on Rentars.';
+    property.description_full || property.description || 'Book your stay on Rentars.';
   const priceLine =
-    typeof property?.price_per_night === 'number' ? `$${property.price_per_night}/night` : undefined;
+    typeof property.price_per_night === 'number' ? `$${property.price_per_night}/night` : undefined;
   const description = [sanitizeDescription(rawDescription), priceLine].filter(Boolean).join(' · ');
 
-  const ogImage = property?.images?.[0]?.url ?? undefined;
+  // Always an absolute URL (property photo or the static OG placeholder).
+  const ogImage = propertyImageUrls(property, siteUrl)[0];
 
   return {
     title,
@@ -168,55 +200,51 @@ export async function generateMetadata({
   };
 }
 
-// ─── Page ─────────────────────────────────────────────────────────────────────
+// ── Structured data (JSON-LD) ─────────────────────────────────────────────────
 
-export default async function PropertyPage({
-  params,
-}: {
-  params: { id: string };
-}) {
-  const property = await resolveProperty(params.id);
+/**
+ * Builds the schema.org JSON-LD block for a property page.
+ *
+ * Exported so metadata tests can assert structured-data accuracy without
+ * rendering the full server component. Only public-safe fields are emitted:
+ * no street addresses, no exact coordinates (approximations only), absolute
+ * image URLs, and offer availability derived from the public `available` flag.
+ */
+/**
+ * Structural input for {@link buildPropertyJsonLd} — the public-safe subset of
+ * the property payload the structured data is generated from. Kept minimal so
+ * tests can assert on focused fixtures and so no private field can sneak in.
+ */
+export interface JsonLdProperty {
+  title?: string;
+  description?: string;
+  description_full?: string;
+  images?: Array<string | { url?: string }> | null;
+  city?: string;
+  country?: string;
+  location?: string;
+  price_per_night?: number;
+  available?: boolean;
+  average_rating?: number;
+  review_count?: number;
+  reviews?: Array<unknown>;
+}
 
-  if (!property || property.status === 'draft' || property.status === 'deleted') {
-    notFound();
-  }
-
-  const siteUrl = getSiteUrl();
-  const canonicalSlug = property.slug ?? property.id;
-
-  // ── Canonical redirect ──────────────────────────────────────────────────────
-  // If the URL segment is a UUID or a stale slug, redirect 301 to the canonical
-  // slug URL.  This keeps search engine equity on a single URL.
-  if (params.id !== canonicalSlug) {
-    redirect(`/property/${canonicalSlug}`);
-  }
-
-  const canonicalUrl = `${siteUrl}/property/${canonicalSlug}`;
-
-  // ── JSON-LD structured data ─────────────────────────────────────────────────
-  const images =
-    property.images && property.images.length > 0
-      ? property.images.map((img) => toAbsoluteUrl(img, siteUrl))
-      : [`${siteUrl}${FALLBACK_OG_IMAGE}`];
-
+export function buildPropertyJsonLd(
+  property: JsonLdProperty,
+  canonicalUrl: string,
+  siteUrl: string,
+): Record<string, unknown> {
+  const images = propertyImageUrls(property, siteUrl);
   const reviewCount = property.review_count ?? property.reviews?.length ?? 0;
+  const record = property as unknown as Record<string, unknown>;
 
-  // Private listings must not expose street address to crawlers.
-  const addressBlock = property.status === 'private'
-    ? {}
-    : {
-        '@type':          'PostalAddress',
-        streetAddress:    property.address,
-        addressLocality:  property.city || property.location,
-        addressCountry:   property.country,
-      };
-
-  const ldJsonLd: Record<string, unknown> = {
+  return {
     '@context': 'https://schema.org',
     '@type':    'LodgingBusiness',
     name:        property.title,
     description: property.description_full || property.description || 'Accommodation on Rentars',
-    image:       property.images?.[0]?.url,
+    image:       images,
     url:         canonicalUrl,
     address: {
       '@type':          'PostalAddress',
@@ -227,13 +255,13 @@ export default async function PropertyPage({
     },
     // #936: never publish exact coordinates in HTML metadata. Only the
     // approved approximation from the public API may be emitted.
-    ...(typeof (property as Record<string, unknown>).approximate_latitude === 'number' &&
-    typeof (property as Record<string, unknown>).approximate_longitude === 'number'
+    ...(typeof record.approximate_latitude === 'number' &&
+    typeof record.approximate_longitude === 'number'
       ? {
           geo: {
             '@type':    'GeoCoordinates',
-            latitude:   (property as Record<string, unknown>).approximate_latitude,
-            longitude:  (property as Record<string, unknown>).approximate_longitude,
+            latitude:   record.approximate_latitude,
+            longitude:  record.approximate_longitude,
           },
         }
       : {}),
@@ -262,6 +290,36 @@ export default async function PropertyPage({
         }
       : {}),
   };
+}
+
+// ─── Page ─────────────────────────────────────────────────────────────────────
+
+export default async function PropertyPage({
+  params,
+}: {
+  params: { id: string };
+}) {
+  const property = await resolveProperty(params.id);
+
+  // Draft, deleted, and private listings resolve to 404 on the public site:
+  // crawlers must never see their content, canonical, or structured data.
+  if (!property || !isIndexable(property)) {
+    notFound();
+  }
+
+  const siteUrl = getSiteUrl();
+  const canonicalSlug = property.slug ?? property.id;
+
+  // ── Canonical redirect ──────────────────────────────────────────────────────
+  // If the URL segment is a UUID or a stale slug, redirect permanently (301) to
+  // the canonical slug URL. A permanent redirect consolidates search engine
+  // equity on a single URL; a temporary one would keep duplicates indexed.
+  if (params.id !== canonicalSlug) {
+    permanentRedirect(`/property/${canonicalSlug}`);
+  }
+
+  const canonicalUrl = `${siteUrl}/property/${canonicalSlug}`;
+  const ldJsonLd = buildPropertyJsonLd(property, canonicalUrl, siteUrl);
 
   return (
     <div
