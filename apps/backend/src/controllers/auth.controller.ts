@@ -19,6 +19,7 @@ import { env } from '@/config/env.js';
 import { AuthError } from '@/types/errors.js';
 import { supabase } from '@/config/supabase.js';
 import type { AuthRequest } from '@/middleware/auth.middleware.js';
+import { sendError } from '@/utils/errorResponse.js';
 
 export async function register(req: Request, res: Response): Promise<void> {
   try {
@@ -117,13 +118,22 @@ export async function refreshAccessToken(req: Request, res: Response): Promise<v
   const { refreshToken } = req.body as { refreshToken?: string };
 
   if (!refreshToken) {
-    res.status(400).json({ error: { code: 'MISSING_TOKEN', message: 'refreshToken is required' } });
+    sendError(res, req, {
+      status: 400,
+      code: 'MISSING_TOKEN',
+      message: 'refreshToken is required',
+      fieldErrors: [{ field: 'refreshToken', code: 'REQUIRED', message: 'refreshToken is required' }],
+    });
     return;
   }
 
   const result = await consumeRefreshToken(refreshToken);
   if (!result) {
-    res.status(401).json({ error: { code: 'INVALID_TOKEN', message: 'Refresh token is invalid or expired' } });
+    sendError(res, req, {
+      status: 401,
+      code: 'INVALID_TOKEN',
+      message: 'Refresh token is invalid or expired',
+    });
     return;
   }
 
@@ -185,7 +195,11 @@ export async function logoutAllDevices(req: Request, res: Response): Promise<voi
   const authHeader = req.headers.authorization;
 
   if (!authHeader?.startsWith('Bearer ')) {
-    res.status(401).json({ error: { code: 'MISSING_TOKEN', message: 'Authorization required' } });
+    sendError(res, req, {
+      status: 401,
+      code: 'MISSING_TOKEN',
+      message: 'Authorization required',
+    });
     return;
   }
 
@@ -194,12 +208,20 @@ export async function logoutAllDevices(req: Request, res: Response): Promise<voi
     const decoded = jwt.verify(authHeader.split(' ')[1], env.JWT_SECRET) as { userId?: string };
     userId = decoded.userId;
   } catch (err) {
-    res.status(401).json({ error: { code: 'INVALID_TOKEN', message: 'Invalid or expired token' } });
+    sendError(res, req, {
+      status: 401,
+      code: 'INVALID_TOKEN',
+      message: 'Invalid or expired token',
+    });
     return;
   }
 
   if (!userId) {
-    res.status(401).json({ error: { code: 'INVALID_TOKEN', message: 'No user ID in token' } });
+    sendError(res, req, {
+      status: 401,
+      code: 'INVALID_TOKEN',
+      message: 'No user ID in token',
+    });
     return;
   }
 
@@ -229,7 +251,11 @@ export async function logoutAllDevices(req: Request, res: Response): Promise<voi
 export async function getCurrentUserHandler(req: AuthRequest, res: Response): Promise<void> {
   const userId = req.user?.id;
   if (!userId) {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(res, req, {
+      status: 401,
+      code: 'UNAUTHORIZED',
+      message: 'Unauthorized',
+    });
     return;
   }
 
@@ -240,11 +266,19 @@ export async function getCurrentUserHandler(req: AuthRequest, res: Response): Pr
     .maybeSingle();
 
   if (error) {
-    res.status(500).json({ error: 'Could not load account' });
+    sendError(res, req, {
+      status: 500,
+      code: 'INTERNAL_ERROR',
+      message: 'Could not load account',
+    });
     return;
   }
   if (!data || (data as { status?: string }).status === 'suspended') {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendError(res, req, {
+      status: 401,
+      code: 'UNAUTHORIZED',
+      message: 'Unauthorized',
+    });
     return;
   }
 

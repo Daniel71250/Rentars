@@ -65,7 +65,7 @@ const MAX_STRING_LENGTH = 500;
  *     authorization, cookie, x-api-key, x-auth-token
  */
 export const SENSITIVE_FIELD_PATTERN =
-  /^(password|passwd|pass|secret|token|key|seed|mnemonic|pin|cvv|cvc|otp|private|signing|api_?key|auth_?key|refresh_?token|access_?token|card_?num(?:ber)?|pan|expir(?:y|ation)|account_?num(?:ber)?|routing_?num(?:ber)?|iban|bic|ssn|tax_?id|drivers?_?licen[sc]e|national_?id|passport|phone|dob|date_?of_?birth|body|payload|raw|content|message|text|authorization|cookie|x-api-key|x-auth-token|smtp_?pass|trustless_?work_?api_?key|supabase_?service_?role_?key|jwt_?secret|metrics_?token|hcaptcha_?secret|smtp)$/i;
+  /^(?:.*(?:password|passwd|secret|token|email|key|card_?num(?:ber)?|routing_?num(?:ber)?|account_?num(?:ber)?)|.*_pass|pass|seed|mnemonic|pin|cvv|cvc|otp|private|signing|pan|expir(?:y|ation)|iban|bic|ssn|tax_?id|drivers?_?licen[sc]e|national_?id|passport|phone|dob|date_?of_?birth|body|payload|raw|content|message|text|authorization|cookie|x-api-key|x-auth-token|smtp)$/i;
 
 // ── Value-pattern redaction ───────────────────────────────────────────────────
 
@@ -93,6 +93,26 @@ const SENSITIVE_VALUE_PATTERNS: Array<{ pattern: RegExp; replacement: string }> 
   {
     pattern: /\b[0-9a-f]{64}\b/gi,
     replacement: '[HEX_SECRET_REDACTED]',
+  },
+  // Stellar secret keys embedded in longer strings (e.g. "seed=S...")
+  {
+    pattern: /(?:seed|secret|private[_-]?key)\s*[=:]\s*S[A-Z2-7]{55}/gi,
+    replacement: '[STELLAR_SECRET_REDACTED]',
+  },
+  // Basic auth credentials in header values
+  {
+    pattern: /\bBasic\s+[A-Za-z0-9+/]+=*/gi,
+    replacement: 'Basic [CREDENTIALS_REDACTED]',
+  },
+  // API key / token query or key-value pairs (api_key=..., token=..., secret=...)
+  {
+    pattern: /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|passwd|token)\s*[=:]\s*[^\s&"',;]+/gi,
+    replacement: '$1=[REDACTED]',
+  },
+  // Card-like digit sequences (13-19 digits, optionally grouped) — full PANs
+  {
+    pattern: /\b(?:\d[ -]?){13,19}\b/g,
+    replacement: '[CARD_NUMBER_REDACTED]',
   },
   // Email addresses — scrubbed from arbitrary string values
   // (the top-level `userId` / `actorId` label can still reference a user; full
@@ -143,7 +163,11 @@ export function redactLogFields(value: unknown, depth = 0): RedactableValue {
   if (typeof value === 'object') {
     const result: Record<string, unknown> = {};
     for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_FIELD_PATTERN.test(key)) {
+      if (isCorrelationField(key)) {
+        // Correlation IDs are non-secret and must survive for tracing, but
+        // still scrub credential-shaped values that may have been smuggled in.
+        result[key] = redactLogFields(nested, depth + 1);
+      } else if (SENSITIVE_FIELD_PATTERN.test(key)) {
         result[key] = '[REDACTED]';
       } else {
         result[key] = redactLogFields(nested, depth + 1);
@@ -192,6 +216,9 @@ export function redactRequestHeaders(
     'accept-encoding',
     'accept-language',
     'x-request-id',
+    'x-correlation-id',
+    'x-operation-id',
+    'x-booking-id',
     'x-forwarded-for',
     'x-real-ip',
     'origin',
@@ -199,11 +226,29 @@ export function redactRequestHeaders(
     'host',
   ]);
 
+  // Headers that are always dropped regardless of allowlist membership.
+  const ALWAYS_REDACT_HEADERS = new Set([
+    'authorization',
+    'proxy-authorization',
+    'cookie',
+    'set-cookie',
+    'x-api-key',
+    'x-auth-token',
+    'x-wallet-secret',
+  ]);
+
   const result: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(headers)) {
     const lower = name.toLowerCase();
-    if (SAFE_HEADERS.has(lower)) {
-      result[name] = value;
+    if (ALWAYS_REDACT_HEADERS.has(lower)) {
+      result[name] = '[REDACTED]';
+    } else if (SAFE_HEADERS.has(lower)) {
+      // Even allowlisted headers are value-scrubbed for embedded credentials.
+      result[name] = Array.isArray(value)
+        ? value.map((entry) => redactStringValue(entry))
+        : typeof value === 'string'
+          ? redactStringValue(value)
+          : value;
     } else {
       result[name] = '[REDACTED]';
     }
@@ -217,3 +262,77 @@ export function redactRequestHeaders(
  */
 export const redactRequestBody = (body: unknown): RedactableValue =>
   redactLogFields(body);
+
+// ── Environment / diagnostic redaction ────────────────────────────────────────
+
+/**
+ * Field-name pattern for environment variables whose values must never be
+ * echoed in validation errors or diagnostics.  Broader than
+ * SENSITIVE_FIELD_PATTERN because env keys are often SCREAMING_SNAKE_CASE
+ * (e.g. JWT_SECRET, SUPABASE_SERVICE_ROLE_KEY, SMTP_PASS).
+ */
+export const SENSITIVE_ENV_FIELD_PATTERN =
+  /(pass(?:word|wd)?|secret|token|key|seed|mnemonic|pin|credential|private|signing|auth|dsn|connection_?string|database_?url|redis_?url|webhook|salt|signature|cookie|session)/i;
+
+/**
+ * Returns true when an environment variable name looks like it holds a
+ * secret value that must be masked in errors and diagnostics.
+ */
+export function isSensitiveEnvField(name: string): boolean {
+  return SENSITIVE_ENV_FIELD_PATTERN.test(name);
+}
+
+/**
+ * Mask a single environment value for safe inclusion in diagnostics.
+ * Secret-typed fields are always fully masked; other values are passed
+ * through value-pattern redaction and length-capped.
+ */
+export function maskEnvValue(name: string, value: unknown): string {
+  if (value === undefined || value === null || value === '') {
+    return '<unset>';
+  }
+  if (isSensitiveEnvField(name)) {
+    return '[REDACTED]';
+  }
+  return redactStringValue(String(value));
+}
+
+/**
+ * Redact credential-looking values from a free-form message (error messages,
+ * diagnostic lines, validation guidance).  Applies the same value patterns as
+ * log redaction, plus common `KEY=value` / `key: value` assignments so that
+ * inline dumps of configuration cannot leak secrets.
+ */
+export function redactSecretsInMessage(message: string): string {
+  let result = message;
+
+  // Inline assignments such as `JWT_SECRET=abc123` or `password: hunter2`
+  result = result.replace(
+    /\b([A-Za-z0-9_.-]*(?:pass(?:word|wd)?|secret|token|key|seed|mnemonic|credential|dsn|webhook)[A-Za-z0-9_.-]*)\s*([=:])\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+    (_match, name: string, sep: string) => `${name}${sep}[REDACTED]`,
+  );
+
+  // Connection strings with embedded credentials (scheme://user:pass@host)
+  result = result.replace(
+    /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi,
+    (_match, scheme: string) => `${scheme}[REDACTED]:[REDACTED]@`,
+  );
+
+  return redactStringValue(result);
+}
+
+/**
+ * Build a safe diagnostic snapshot of an environment object: field names are
+ * preserved (so operators can see what is configured) while values of
+ * secret-typed fields are masked and all remaining values are scrubbed for
+ * credential-looking content.
+ */
+export function redactEnvSnapshot(
+  env: Record<string, string | undefined>,
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    result[name] = maskEnvValue(name, value);
+  }
+  return result;
+}

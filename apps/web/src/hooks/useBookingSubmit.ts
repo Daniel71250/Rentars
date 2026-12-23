@@ -23,6 +23,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { apiFetch } from '@/lib/apiFetch';
 import { useOnlineStatus } from './useOnlineStatus';
 import {
   saveDraft,
@@ -134,7 +135,7 @@ export function useBookingSubmit(propertyId: string): UseBookingSubmitResult {
     // blindly resending, ask the server whether it already committed the booking.
     setStatus('checking_status');
 
-    fetch(`${API_URL}/api/v1/bookings/idempotency-status`, {
+    apiFetch(`${API_URL}/api/v1/bookings/idempotency-status`, {
       method: 'GET',
       headers: {
         'Content-Type': 'application/json',
@@ -221,7 +222,7 @@ export function useBookingSubmit(propertyId: string): UseBookingSubmitResult {
       pendingKeyRef.current = idempotencyKeyRef.current;
 
       try {
-        const res = await fetch(`${API_URL}/api/v1/bookings`, {
+        const res = await apiFetch(`${API_URL}/api/v1/bookings`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

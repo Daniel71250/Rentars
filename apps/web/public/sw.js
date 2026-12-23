@@ -12,21 +12,24 @@
  * When offline, stale cached content is marked and unsafe mutations are disabled.
  */
 
-// Version identifier. A build step may inject a concrete value by replacing the
-// fallback below (e.g. `const CACHE_VERSION = 'v1.2.3';`). When no injection
-// happens we fall back to a static version so the SW still works.
-const CACHE_VERSION = 'v1';
+// Version identifier. The build replaces the placeholder literals below with the
+// current deployment id (see ServiceWorkerVersionPlugin in next.config.ts), so
+// every deployment gets fresh cache names and stale assets are evicted on
+// activate. The placeholder values are never shipped as-is in production.
+const CACHE_VERSION = '__SW_CACHE_VERSION__';
 const STATIC_CACHE = `rentars-static-${CACHE_VERSION}`;
 const RUNTIME_CACHE = `rentars-runtime-${CACHE_VERSION}`;
 const PUBLIC_PAGE_CACHE = `rentars-public-pages-${CACHE_VERSION}`;
 
 // Caches that may contain user-specific data and must be purged on logout/switch.
-const USER_CACHES = [RUNTIME_CACHE, PUBLIC_PAGE_CACHE];
+// Only the public-page cache can ever hold user-visible content; the static
+// cache holds non-user-specific assets and is intentionally excluded.
+const USER_CACHES = [PUBLIC_PAGE_CACHE];
 
 // When set (e.g. injected by a build), tells the page that an immediate reload
 // is required for compatibility with the backend. Empty string means no forced
 // reload is needed.
-const REQUIRED_MIN_VERSION = '';
+const REQUIRED_MIN_VERSION = '__SW_REQUIRED_MIN_VERSION__';
 
 const STATIC_ASSETS = [
   '/',
@@ -131,13 +134,34 @@ self.addEventListener('message', (event) => {
         if (type === 'LOGOUT') {
           await detachPushSubscription();
         }
+        // Tell every open client (not just the sender) that user data is gone
+        // so the UI can drop any in-memory copies and re-render safely.
+        await broadcastToClients({ type: 'USER_CACHES_PURGED', reason: type });
         if (event.source && event.source.postMessage) {
-          event.source.postMessage({ type: 'USER_CACHES_PURGED' });
+          event.source.postMessage({ type: 'USER_CACHES_PURGED', reason: type });
         }
       })()
     );
   }
 });
+
+// Broadcast a message to all controlled/uncontrolled window clients.
+async function broadcastToClients(message) {
+  if (!self.clients || !self.clients.matchAll) return;
+  try {
+    const clientList = await self.clients.matchAll({
+      type: 'window',
+      includeUncontrolled: true,
+    });
+    for (const client of clientList) {
+      if (client.postMessage) {
+        client.postMessage(message);
+      }
+    }
+  } catch {
+    // Best-effort: ignore failures.
+  }
+}
 
 // Detach the current push subscription (best-effort). Used on logout so the
 // device stops receiving notifications for the previous account.
@@ -267,6 +291,22 @@ async function purgeUserCaches() {
       .filter((name) => USER_CACHES.includes(name))
       .map((name) => caches.delete(name))
   );
+  // Also drop any cached responses that were stored under a private path or
+  // API route (defensive: older SW versions may have persisted them).
+  const runtime = await caches.open(RUNTIME_CACHE);
+  const requests = await runtime.keys();
+  await Promise.all(
+    requests
+      .filter((req) => {
+        try {
+          const path = new URL(req.url).pathname;
+          return path.startsWith('/api/') || isPrivatePath(path);
+        } catch {
+          return false;
+        }
+      })
+      .map((req) => runtime.delete(req))
+  );
 }
 
 // Fetch strategy
@@ -284,7 +324,9 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Private/authenticated paths: network-only, never cached
+  // Private/authenticated paths: network-only, never cached. When offline,
+  // respond with the offline page (never a cached private response) and
+  // signal the offline state so the UI can disable unsafe mutations.
   if (isPrivatePath(url.pathname)) {
     event.respondWith(networkOnly(request));
     return;
@@ -348,6 +390,7 @@ async function networkOnly(request) {
   try {
     return await fetch(request);
   } catch {
+    await broadcastToClients({ type: 'OFFLINE_STATE', offline: true });
     return offlineFallbackResponse();
   }
 }
@@ -371,6 +414,7 @@ async function networkFirstPublicPage(request) {
     }
     return response;
   } catch {
+    await broadcastToClients({ type: 'OFFLINE_STATE', offline: true });
     const cached = await caches.match(request);
     if (cached) {
       return markStale(cached);
@@ -404,4 +448,20 @@ async function offlineFallbackResponse() {
       'X-Rentars-Offline': 'true',
     },
   });
+}
+
+// Re-export helpers for unit tests (no-op in the browser SW context).
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    CACHE_VERSION,
+    STATIC_CACHE,
+    RUNTIME_CACHE,
+    PUBLIC_PAGE_CACHE,
+    USER_CACHES,
+    PUBLIC_PAGE_PATHS,
+    PRIVATE_PATH_PREFIXES,
+    isPrivatePath,
+    isPublicPage,
+    isStaticAsset,
+  };
 }

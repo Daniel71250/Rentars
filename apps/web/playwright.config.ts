@@ -1,9 +1,16 @@
 import { defineConfig, devices } from '@playwright/test';
 
-// Cross-browser coverage (firefox/webkit) is expensive and flaky-prone, so it
-// only runs in the scheduled matrix job (or when explicitly requested) rather
-// than on every pull request.
-const fullMatrix = !!process.env.PLAYWRIGHT_FULL_MATRIX;
+// Cross-browser coverage (firefox/webkit) is expensive and flaky-prone, so
+// plain `yarn e2e` selects only the Chromium projects (desktop + Android
+// viewport). The full matrix (firefox, webkit, iOS Safari) runs on push-to-main
+// CI jobs and via `yarn e2e:matrix`.
+//
+// Project names are load-bearing: CI workflows and package.json e2e scripts
+// filter with `--project=<name>` (chromium, firefox, webkit, mobile-chrome,
+// mobile-safari). Keep those names in sync with:
+//   .github/workflows/ci.yml        (frontend-e2e, accessibility-audit)
+//   .github/workflows/smoke-tests.yml
+//   apps/web/package.json           (e2e* scripts)
 
 export default defineConfig({
   testDir: './e2e',
@@ -39,26 +46,57 @@ export default defineConfig({
       caret: 'hide',
     },
   },
+  // Keyboard and touch interaction checks (focus trapping, escape/cancel
+  // semantics, validation focus, step navigation) run against the same
+  // responsive projects as the visual regression suite. The timeout is
+  // generous enough for multi-step flows on emulated touch devices.
+  timeout: 60_000,
+  expect: {
+    timeout: 10_000,
+    toHaveScreenshot: {
+      // Ignore anti-aliasing differences between platforms
+      threshold: 0.2,
+      // Fail on any material layout change rather than only large ones
+      maxDiffPixelRatio: 0.01,
+      // Stabilise animations before capturing
+      animations: 'disabled',
+      caret: 'hide',
+    },
+  },
   projects: [
     // Required CI coverage: Chromium desktop + mobile viewports.
+    // `chromium` and `mobile-chrome` share the Chromium browser download.
     {
-      name: 'chromium-desktop',
+      name: 'chromium',
       use: { ...devices['Desktop Chrome'] },
     },
     {
-      name: 'chromium-mobile',
+      name: 'mobile-chrome',
       use: { ...devices['Pixel 5'] },
     },
+    // iOS Safari viewport — requires the WebKit browser download.
     {
-      name: 'chromium-mobile-ios',
+      name: 'mobile-safari',
       use: { ...devices['iPhone 13'] },
+    },
+    // Full-matrix engines — run on push-to-main CI and via `yarn e2e:matrix`.
+    // Not part of the default `yarn e2e` selection.
+    {
+      name: 'firefox',
+      use: { ...devices['Desktop Firefox'] },
+    },
+    {
+      name: 'webkit',
+      use: { ...devices['Desktop Safari'] },
     },
     // Documented responsive breakpoints used by the visual regression suite.
     // Each project pins a viewport so snapshots are captured at the exact
     // widths documented for property detail, search, booking and host
-    // listing pages.
+    // listing pages. The same projects also run the keyboard/touch
+    // interaction specs (e2e/responsive and e2e/keyboard).
     {
       name: 'responsive-narrow',
+      testMatch: /(responsive|keyboard).*\.spec\.ts/,
       use: {
         ...devices['Desktop Chrome'],
         viewport: { width: 375, height: 812 },
@@ -68,6 +106,7 @@ export default defineConfig({
     },
     {
       name: 'responsive-medium',
+      testMatch: /(responsive|keyboard).*\.spec\.ts/,
       use: {
         ...devices['Desktop Chrome'],
         viewport: { width: 768, height: 1024 },
@@ -76,11 +115,24 @@ export default defineConfig({
     },
     {
       name: 'responsive-wide',
+      testMatch: /(responsive|keyboard).*\.spec\.ts/,
       use: {
         ...devices['Desktop Chrome'],
         viewport: { width: 1440, height: 900 },
       },
     },
+    ...(fullMatrix
+      ? [
+          {
+            name: 'firefox-desktop',
+            use: { ...devices['Desktop Firefox'] },
+          },
+          {
+            name: 'webkit-desktop',
+            use: { ...devices['Desktop Safari'] },
+          },
+        ]
+      : []),
   ],
   webServer: {
     command: process.env.CI ? 'yarn start' : 'yarn dev',

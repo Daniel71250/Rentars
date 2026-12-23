@@ -33,7 +33,6 @@ function makeEventKey(table: string, id: string | undefined, eventType: string):
   if (!id) return null;
   return `${table}:${eventType}:${id}`;
 }
-=======
 
 // ── Connection status ──────────────────────────────────────────────────────────
 
@@ -54,7 +53,6 @@ export interface RealtimeOptions {
    */
   onReconnect?: () => void | Promise<void>;
 }
-=======
 
 export interface RealtimeResult {
   /** Current connection status of the real-time channel. */
@@ -118,7 +116,6 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
     hasConnectedOnceRef.current = false;
     retryAttemptRef.current = 0;
   }, []);
-=======
 
   /** Fetch notifications created after lastSeenAt and merge them in. */
   const catchUpMissedNotifications = useCallback(async () => {
@@ -179,7 +176,6 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
     });
     subscriptionsRef.current = [];
   }, []);
-=======
 
   const connect = useCallback(() => {
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
@@ -315,7 +311,6 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cleanup, catchUpMissedNotifications, markEventProcessed]);
-=======
 
   // Forward-declare so connect() can reference it before it's defined
   // (the real implementation is assigned below)
@@ -348,7 +343,6 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
       if (isMountedRef.current) connect();
     }, delay);
   }, [connect]);
-=======
 
   // ── Mount / unmount / account change ─────────────────────────────────────────
   const userId = options.userId;

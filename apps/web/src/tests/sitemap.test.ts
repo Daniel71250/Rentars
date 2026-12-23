@@ -72,10 +72,35 @@ describe('sitemap', () => {
     expect(urls.some((u) => u.includes('private-listing'))).toBe(false);
   });
 
-  it('falls back to id when a property has no slug', async () => {
-    mockProperties([{ id: 'legacy-id-123', status: 'active' }]);
+  it('#1198: excludes slug-less rows (legacy UUID-only paths) so the sitemap never lists redirect URLs', async () => {
+    mockProperties([
+      { id: 'legacy-id-123', status: 'active' },
+      { id: 'p2', slug: 'slug-listing', status: 'active' },
+    ]);
     const entries = await sitemap();
-    expect(entries.some((e) => e.url.endsWith('/property/legacy-id-123'))).toBe(true);
+    const urls = entries.map((e) => e.url);
+    expect(urls.some((u) => u.endsWith('/property/legacy-id-123'))).toBe(false);
+    expect(urls.some((u) => u.includes('slug-listing'))).toBe(true);
+  });
+
+  it('#1198: deduplicates rows that share a canonical slug', async () => {
+    mockProperties([
+      { id: 'p1', slug: 'shared-slug', status: 'active' },
+      { id: 'p2', slug: 'shared-slug', status: 'active' },
+    ]);
+    const entries = await sitemap();
+    const shared = entries.filter((e) => e.url.endsWith('/property/shared-slug'));
+    expect(shared).toHaveLength(1);
+  });
+
+  it('lists only indexable static routes (no /login or /register)', async () => {
+    mockProperties([]);
+    const entries = await sitemap();
+    const urls = entries.map((e) => e.url);
+    expect(urls).toContain('http://localhost:3000/terms');
+    expect(urls).toContain('http://localhost:3000/privacy');
+    expect(urls.some((u) => u.endsWith('/login'))).toBe(false);
+    expect(urls.some((u) => u.endsWith('/register'))).toBe(false);
   });
 
   it('returns only static routes when the backend request fails', async () => {
@@ -93,5 +118,23 @@ describe('robots', () => {
       expect.arrayContaining(['/dashboard', '/dashboard/*', '/login', '/register']),
     );
     expect(result.sitemap).toBe('http://localhost:3000/sitemap.xml');
+  });
+
+  it('#1198: disallows tokenised account-recovery and preference routes', () => {
+    const result = robots();
+    const rule = Array.isArray(result.rules) ? result.rules[0] : result.rules;
+    expect(rule?.disallow).toEqual(
+      expect.arrayContaining([
+        '/reset-password',
+        '/verify-email',
+        '/forgot-password',
+        '/preferences',
+        '/preferences/*',
+        '/admin',
+        '/admin/*',
+        '/booking',
+        '/booking/*',
+      ]),
+    );
   });
 });
