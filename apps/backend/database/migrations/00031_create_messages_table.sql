@@ -65,6 +65,27 @@ CREATE INDEX IF NOT EXISTS idx_message_read_markers_source_event ON message_read
 -- Unread count computation: messages addressed to a user that have no read marker.
 CREATE INDEX IF NOT EXISTS idx_messages_recipient_unmarked ON messages(recipient_id, property_id, created_at)
   WHERE read_at IS NULL;
-</｜｜DSML｜｜ parameter>
-</｜｜DSML｜｜ invoke>
-</｜｜DSML｜｜ calls>
+
+-- #1151: Attachment metadata for a message thread. Only durable metadata is
+-- stored here — the bytes live in object storage and are referenced by
+-- `storage_path`, which is only ever handed out as a short-lived signed URL to
+-- an authorized thread participant. `message_id` is nullable because an
+-- attachment may be staged before its message row exists; when it is set it
+-- must belong to the same thread, which the application layer verifies.
+CREATE TABLE IF NOT EXISTS message_attachments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  property_id UUID NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+  message_id UUID REFERENCES messages(id) ON DELETE SET NULL,
+  uploader_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  file_name TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  size_bytes BIGINT NOT NULL CHECK (size_bytes > 0),
+  storage_path TEXT NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT message_attachments_file_name_len CHECK (char_length(file_name) BETWEEN 1 AND 255),
+  CONSTRAINT message_attachments_storage_path_present CHECK (char_length(storage_path) > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_attachments_property ON message_attachments(property_id);
+CREATE INDEX IF NOT EXISTS idx_message_attachments_message ON message_attachments(message_id);
+CREATE INDEX IF NOT EXISTS idx_message_attachments_uploader ON message_attachments(uploader_id);

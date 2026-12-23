@@ -1,4 +1,4 @@
-import * as StellarSdk from '@stellar/stellar-sdk';
+import type * as StellarSdkTypes from '@stellar/stellar-sdk';
 
 export type StellarNetwork = 'testnet' | 'mainnet';
 
@@ -32,11 +32,28 @@ export function setActiveNetwork(network: StellarNetwork | null): void {
   activeNetwork = network;
 }
 
+/**
+ * Load the Stellar SDK on demand and cache the module. The SDK (~200KB
+ * gzipped) is only needed once a wallet/Horizon operation runs, so public
+ * routes never pay for it in the initial bundle (#1199).
+ */
+let stellarSdkPromise: Promise<typeof import('@stellar/stellar-sdk')> | null = null;
+
+export async function loadStellarSdk(): Promise<typeof import('@stellar/stellar-sdk')> {
+  if (!stellarSdkPromise) {
+    stellarSdkPromise = import('@stellar/stellar-sdk');
+  }
+  return stellarSdkPromise;
+}
+
 export function getNetworkConfig(network: StellarNetwork = activeNetwork ?? 'testnet') {
   return STELLAR_NETWORKS[network];
 }
 
-export function getHorizonServer(network: StellarNetwork = activeNetwork ?? 'testnet') {
+export async function getHorizonServer(
+  network: StellarNetwork = activeNetwork ?? 'testnet',
+): Promise<StellarSdkTypes.Horizon.Server> {
+  const StellarSdk = await loadStellarSdk();
   const config = getNetworkConfig(network);
   return new StellarSdk.Horizon.Server(config.horizonUrl);
 }

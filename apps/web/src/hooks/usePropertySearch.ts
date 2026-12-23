@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import type { LatLngBounds } from 'leaflet';
 import type { FilterState } from '@/components/search/FilterSidebar';
 import type { PriceHistogramResult } from '@/types/search';
+import { apiFetch } from '@/lib/apiFetch';
 
 export interface SearchResult {
   id: string;
@@ -102,7 +103,7 @@ export function usePropertySearch(options: UseSearchOptions = {}) {
       try {
         const params = buildParams(query, filters, pageNum);
 
-        const response = await fetch(`/api/v1/properties/search/advanced?${params}`, {
+        const response = await apiFetch(`/api/v1/properties/search/advanced?${params}`, {
           signal: abortControllerRef.current.signal,
         });
 
@@ -195,7 +196,7 @@ export function usePropertySearch(options: UseSearchOptions = {}) {
           if (filters.amenities?.length) filters.amenities.forEach((a) => params.append('amenities', a));
           params.append('limit', '100');
 
-          const response = await fetch(`/api/v1/properties/search/bounds?${params}`, {
+          const response = await apiFetch(`/api/v1/properties/search/bounds?${params}`, {
             signal: abortControllerRef.current.signal,
           });
 
@@ -232,7 +233,7 @@ export function usePropertySearch(options: UseSearchOptions = {}) {
       return;
     }
     try {
-      const res = await fetch(`/api/v1/properties/search/suggestions?q=${encodeURIComponent(prefix)}&limit=5`);
+      const res = await apiFetch(`/api/v1/properties/search/suggestions?q=${encodeURIComponent(prefix)}&limit=5`);
       if (!res.ok) throw new Error();
       const data = await res.json();
       setSuggestions(data.map((item: { query: string }) => item.query));
@@ -243,7 +244,7 @@ export function usePropertySearch(options: UseSearchOptions = {}) {
 
   const getTrending = useCallback(async () => {
     try {
-      const res = await fetch('/api/v1/properties/search/trending');
+      const res = await apiFetch('/api/v1/properties/search/trending');
       if (!res.ok) throw new Error();
       const data = await res.json();
       setSuggestions(data.map((item: { query: string }) => item.query));
@@ -254,7 +255,7 @@ export function usePropertySearch(options: UseSearchOptions = {}) {
 
   const applyZeroResultSuggestion = useCallback(
     async (suggestion: ZeroResultSuggestion, currentFilters: Partial<FilterState> = {}) => {
-      fetch('/api/v1/properties/search/suggestion-accepted', {
+      apiFetch('/api/v1/properties/search/suggestion-accepted', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ suggestion_type: suggestion.type, original_query: lastQueryRef.current }),

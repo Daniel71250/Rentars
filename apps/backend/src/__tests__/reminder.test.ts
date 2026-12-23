@@ -18,16 +18,25 @@ import {
   runReminderScheduler,
   getLeadTimeHours,
   isInQuietHours,
+  localDateTimeToUtc,
+  isLocalAnchorDue,
+  computeScheduleVersion,
+  resolveSourceTimezone,
 } from '../services/reminder.service.js';
 import type { NotificationPreferences } from '../services/notification.service.js';
 
 // ─── Supabase mock ────────────────────────────────────────────────────────────
 
-const mockInsert      = vi.fn();
+const mockUpsert      = vi.fn();
 const mockMaybeSingle = vi.fn();
+const mockCurrentBookingMaybeSingle = vi.fn();
 const mockSingle      = vi.fn();
 const mockSelectEqEq  = vi.fn(() => ({ maybeSingle: mockMaybeSingle }));
 const mockSelectEq    = vi.fn(() => ({
+  maybeSingle: mockMaybeSingle,
+  eq: mockSelectEqEq,
+}));
+mockSelectEqEq.mockImplementation(() => ({
   maybeSingle: mockMaybeSingle,
   eq: mockSelectEqEq,
 }));
@@ -49,13 +58,17 @@ const mockLte   = vi.fn(makeLteResult);
 const mockGte   = vi.fn(() => ({ lte: mockLte }));
 
 // eq() used by processPaymentDeadlineReminders / processDisputeReminders
-const mockBookingEq = vi.fn(() => ({ gte: mockGte, lte: mockLte }));
+const mockBookingEq = vi.fn(() => ({
+  gte: mockGte,
+  lte: mockLte,
+  maybeSingle: mockCurrentBookingMaybeSingle,
+}));
 const mockBookingSelect = vi.fn(() => ({ gte: mockGte, eq: mockBookingEq }));
 
 const mockFrom = vi.fn((table: string) => {
   if (table === 'booking_reminders') {
     return {
-      insert: mockInsert,
+      upsert: mockUpsert,
       select: vi.fn(() => ({ eq: mockSelectEq })),
     };
   }
@@ -96,22 +109,36 @@ mockSingle.mockResolvedValue({ data: { email: 'user@example.com' }, error: null 
 describe('markReminderSent()', () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it('returns true on a successful insert', async () => {
-    mockInsert.mockResolvedValueOnce({ error: null });
-    const result = await markReminderSent('booking-1', 'checkin_tenant');
+  it('persists the sent reminder with its UTC schedule and idempotency key', async () => {
+    mockUpsert.mockResolvedValueOnce({ error: null });
+    const scheduledFor = new Date('2027-03-28T07:00:00.000Z');
+    const result = await markReminderSent(
+      'booking-1',
+      'checkin_tenant',
+      123,
+      scheduledFor,
+      'Europe/Berlin',
+    );
     expect(result).toBe(true);
-    expect(mockInsert).toHaveBeenCalledOnce();
+    expect(mockUpsert).toHaveBeenCalledOnce();
+    expect(mockUpsert.mock.calls[0][0]).toMatchObject({
+      schedule_version: 123,
+      idempotency_key: 'booking-1:checkin_tenant:123',
+      status: 'sent',
+      scheduled_utc: scheduledFor.toISOString(),
+      source_timezone: 'Europe/Berlin',
+    });
   });
 
-  it('returns false on a unique_violation (already sent)', async () => {
-    mockInsert.mockResolvedValueOnce({ error: { code: '23505', message: 'unique' } });
-    const result = await markReminderSent('booking-1', 'checkin_tenant');
+  it('returns false on a unique_violation', async () => {
+    mockUpsert.mockResolvedValueOnce({ error: { code: '23505', message: 'unique' } });
+    const result = await markReminderSent('booking-1', 'checkin_tenant', 123);
     expect(result).toBe(false);
   });
 
   it('throws on unexpected DB errors', async () => {
-    mockInsert.mockResolvedValueOnce({ error: { code: '42P01', message: 'relation missing' } });
-    await expect(markReminderSent('booking-1', 'checkin_tenant')).rejects.toThrow('relation missing');
+    mockUpsert.mockResolvedValueOnce({ error: { code: '42P01', message: 'relation missing' } });
+    await expect(markReminderSent('booking-1', 'checkin_tenant', 123)).rejects.toThrow('relation missing');
   });
 });
 
@@ -122,13 +149,13 @@ describe('isReminderSent()', () => {
 
   it('returns true when a row exists', async () => {
     mockMaybeSingle.mockResolvedValueOnce({ data: { id: 'row-1' }, error: null });
-    const result = await isReminderSent('booking-1', 'checkin_tenant');
+    const result = await isReminderSent('booking-1', 'checkin_tenant', 123);
     expect(result).toBe(true);
   });
 
   it('returns false when no row exists', async () => {
     mockMaybeSingle.mockResolvedValueOnce({ data: null, error: null });
-    const result = await isReminderSent('booking-1', 'checkin_tenant');
+    const result = await isReminderSent('booking-1', 'checkin_tenant', 123);
     expect(result).toBe(false);
   });
 });
@@ -137,20 +164,26 @@ describe('isReminderSent()', () => {
 
 /** Build a minimal booking row returned by the Supabase query mock. */
 function makeBookingRow(id = 'booking-1') {
+  const eventDate = new Date().toISOString().slice(0, 10);
   return {
     id,
     tenant_id:  'tenant-1',
-    check_in:   new Date(Date.now() + 12 * 3_600_000).toISOString().slice(0, 10),
-    check_out:  new Date(Date.now() + 36 * 3_600_000).toISOString().slice(0, 10),
+    check_in:   eventDate,
+    check_out:  eventDate,
     total_price: 300,
     guest_count: 2,
-    properties: { title: 'Beach House', owner_id: 'host-1' },
+    status: 'Confirmed',
+    updated_at: new Date().toISOString(),
+    properties: { title: 'Beach House', owner_id: 'host-1', timezone: 'UTC' },
   };
 }
 
 describe('runReminderScheduler()', () => {
+  const originalAnchorHour = process.env.REMINDER_LOCAL_ANCHOR_HOUR;
+
   beforeEach(() => {
     vi.clearAllMocks();
+    process.env.REMINDER_LOCAL_ANCHOR_HOUR = '0';
 
     // Notification succeeds
     mockCreateNotificationWithEmail.mockResolvedValue({ success: true });
@@ -163,9 +196,19 @@ describe('runReminderScheduler()', () => {
 
     // Email lookup
     mockSingle.mockResolvedValue({ data: { email: 'u@example.com' }, error: null });
+    mockCurrentBookingMaybeSingle.mockResolvedValue({
+      data: makeBookingRow(),
+      error: null,
+    });
 
     // isReminderSent: default = not yet sent
     mockMaybeSingle.mockResolvedValue({ data: null, error: null });
+    mockUpsert.mockResolvedValue({ error: null });
+  });
+
+  afterEach(() => {
+    if (originalAnchorHour === undefined) delete process.env.REMINDER_LOCAL_ANCHOR_HOUR;
+    else process.env.REMINDER_LOCAL_ANCHOR_HOUR = originalAnchorHour;
   });
 
   it('sends reminders for a booking in the window and returns sent count > 0', async () => {
@@ -177,7 +220,7 @@ describe('runReminderScheduler()', () => {
     mockNot.mockResolvedValueOnce({ data: [], error: null });
 
     // markReminderSent: first call = new insert (tenant), second = new insert (host)
-    mockInsert
+    mockUpsert
       .mockResolvedValueOnce({ error: null }) // checkin_tenant
       .mockResolvedValueOnce({ error: null }); // checkin_host
 
@@ -194,10 +237,10 @@ describe('runReminderScheduler()', () => {
     mockNot.mockResolvedValueOnce({ data: [row], error: null });
     mockNot.mockResolvedValueOnce({ data: [], error: null });
 
-    // Both inserts return unique_violation — already sent
-    mockInsert
-      .mockResolvedValueOnce({ error: { code: '23505', message: 'unique' } })
-      .mockResolvedValueOnce({ error: { code: '23505', message: 'unique' } });
+    // Both reminder records already exist as sent.
+    mockMaybeSingle
+      .mockResolvedValueOnce({ data: { id: 'tenant-reminder' }, error: null })
+      .mockResolvedValueOnce({ data: { id: 'host-reminder' }, error: null });
 
     const result = await runReminderScheduler();
 
@@ -220,16 +263,55 @@ describe('runReminderScheduler()', () => {
     expect(result.data!.skipped).toBe(0);
   });
 
+  it('does not deliver reminders for a cancelled booking', async () => {
+    const row = { ...makeBookingRow('booking-cancelled'), status: 'Cancelled' };
+    mockNot.mockResolvedValueOnce({ data: [row], error: null });
+    mockNot.mockResolvedValueOnce({ data: [], error: null });
+
+    const result = await runReminderScheduler();
+
+    expect(result.success).toBe(true);
+    expect(mockCreateNotificationWithEmail).not.toHaveBeenCalled();
+    expect(mockUpsert).not.toHaveBeenCalled();
+  });
+
+  it('rechecks status after fetching a booking and skips a newly cancelled booking', async () => {
+    const row = makeBookingRow('booking-cancelled-after-scan');
+    mockNot.mockResolvedValueOnce({ data: [row], error: null });
+    mockNot.mockResolvedValueOnce({ data: [], error: null });
+    mockCurrentBookingMaybeSingle.mockResolvedValue({
+      data: { ...row, status: 'Cancelled' },
+      error: null,
+    });
+
+    const result = await runReminderScheduler();
+
+    expect(result.success).toBe(true);
+    expect(mockCreateNotificationWithEmail).not.toHaveBeenCalled();
+    expect(mockUpsert).not.toHaveBeenCalled();
+  });
+
+  it('skips a check-in reminder when the booking was rescheduled after the scan', async () => {
+    const row = makeBookingRow('booking-rescheduled-after-scan');
+    mockNot.mockResolvedValueOnce({ data: [row], error: null });
+    mockNot.mockResolvedValueOnce({ data: [], error: null });
+    mockCurrentBookingMaybeSingle.mockResolvedValue({
+      data: { ...row, check_in: '2099-08-02' },
+      error: null,
+    });
+
+    const result = await runReminderScheduler();
+
+    expect(result.success).toBe(true);
+    expect(mockCreateNotificationWithEmail).not.toHaveBeenCalled();
+    expect(mockUpsert).not.toHaveBeenCalled();
+  });
+
   it('respects user preference — skips if booking_reminder is disabled', async () => {
     const row = makeBookingRow('booking-pref');
 
     mockNot.mockResolvedValueOnce({ data: [row], error: null });
     mockNot.mockResolvedValueOnce({ data: [], error: null });
-
-    // Insert succeeds (not yet sent)
-    mockInsert
-      .mockResolvedValueOnce({ error: null })
-      .mockResolvedValueOnce({ error: null });
 
     // Preferences: booking_reminder disabled for both users
     mockGetPreferences.mockResolvedValue({
@@ -244,7 +326,8 @@ describe('runReminderScheduler()', () => {
     const result = await runReminderScheduler();
 
     expect(result.success).toBe(true);
-    // Marked as sent in DB but not actually delivered
+    // Disabled reminders do not create an idempotency record.
+    expect(mockUpsert).not.toHaveBeenCalled();
     expect(mockCreateNotificationWithEmail).not.toHaveBeenCalled();
   });
 
@@ -257,8 +340,8 @@ describe('runReminderScheduler()', () => {
       .mockResolvedValueOnce({ data: [checkInRow],  error: null })
       .mockResolvedValueOnce({ data: [checkOutRow], error: null });
 
-    // Four inserts: tenant+host for checkin, tenant+host for checkout
-    mockInsert
+    // Upserts: tenant+host for each check-in/check-out event.
+    mockUpsert
       .mockResolvedValue({ error: null });
 
     const result = await runReminderScheduler();
@@ -274,7 +357,7 @@ describe('runReminderScheduler()', () => {
     mockNot.mockResolvedValueOnce({ data: [], error: null });
 
     // Unexpected DB error
-    mockInsert.mockResolvedValue({
+    mockUpsert.mockResolvedValue({
       error: { code: '42P01', message: 'table missing' },
     });
 
@@ -284,22 +367,27 @@ describe('runReminderScheduler()', () => {
     expect(result.data!.errors).toBeGreaterThan(0);
   });
 
-  it('prevents duplicate sends with concurrent scheduler invocations', async () => {
+  it('prevents duplicate sends across scheduler retries', async () => {
     const row = makeBookingRow('booking-concurrent');
 
-    // Simulate two concurrent invocations querying the same booking
+    // Simulate two scheduler passes querying the same booking.
     mockNot
       .mockResolvedValueOnce({ data: [row], error: null })
       .mockResolvedValueOnce({ data: [], error: null })
       .mockResolvedValueOnce({ data: [row], error: null })
       .mockResolvedValueOnce({ data: [], error: null });
 
-    // First invocation succeeds, second gets unique violation (race condition)
-    mockInsert
+    // First invocation persists sent state; the second pass observes it.
+    mockUpsert
       .mockResolvedValueOnce({ data: [{ id: 'reminder-1' }], error: null }) // A: tenant sent
-      .mockResolvedValueOnce({ data: [{ id: 'reminder-2' }], error: null }) // A: host sent
-      .mockResolvedValueOnce({ error: { code: '23505', message: 'unique' } }) // B: tenant already sent
-      .mockResolvedValueOnce({ error: { code: '23505', message: 'unique' } }); // B: host already sent
+      .mockResolvedValueOnce({ data: [{ id: 'reminder-2' }], error: null }); // A: host sent
+
+    // The second run observes persisted sent rows.
+    mockMaybeSingle
+      .mockResolvedValueOnce({ data: null, error: null })
+      .mockResolvedValueOnce({ data: null, error: null })
+      .mockResolvedValueOnce({ data: { id: 'reminder-1' }, error: null })
+      .mockResolvedValueOnce({ data: { id: 'reminder-2' }, error: null });
 
     const resultA = await runReminderScheduler();
     const resultB = await runReminderScheduler();
@@ -457,6 +545,46 @@ function utcAt(hour: number, minute = 0): Date {
   return d;
 }
 
+describe('reminder schedule timezone helpers', () => {
+  it('resolves the property timezone before the participant preference timezone', () => {
+    expect(resolveSourceTimezone('Europe/Berlin', 'America/Los_Angeles')).toBe('Europe/Berlin');
+    expect(resolveSourceTimezone('invalid-zone', 'America/Los_Angeles')).toBe('America/Los_Angeles');
+    expect(resolveSourceTimezone(undefined, undefined)).toBe('UTC');
+  });
+
+  it('converts the 09:00 local anchor through both DST boundaries', () => {
+    expect(localDateTimeToUtc('2027-03-28', 9, 0, 'Europe/Berlin').toISOString())
+      .toBe('2027-03-28T07:00:00.000Z');
+    expect(localDateTimeToUtc('2027-10-31', 9, 0, 'Europe/Berlin').toISOString())
+      .toBe('2027-10-31T08:00:00.000Z');
+  });
+
+  it('does not make the date reminder due before the local anchor', () => {
+    expect(isLocalAnchorDue(
+      '2027-03-28',
+      'Europe/Berlin',
+      new Date('2027-03-28T06:59:00.000Z'),
+      9,
+    )).toBe(false);
+    expect(isLocalAnchorDue(
+      '2027-03-28',
+      'Europe/Berlin',
+      new Date('2027-03-28T07:00:00.000Z'),
+      9,
+    )).toBe(true);
+  });
+
+  it('changes only the version for the rescheduled date type', () => {
+    const booking = { check_in: '2027-08-01', check_out: '2027-08-05' };
+    const rescheduled = { ...booking, check_in: '2027-08-02' };
+
+    expect(computeScheduleVersion(booking, 'checkin_tenant', 'UTC', 9))
+      .not.toBe(computeScheduleVersion(rescheduled, 'checkin_tenant', 'UTC', 9));
+    expect(computeScheduleVersion(booking, 'checkout_tenant', 'UTC', 9))
+      .toBe(computeScheduleVersion(rescheduled, 'checkout_tenant', 'UTC', 9));
+  });
+});
+
 // ─── isInQuietHours ───────────────────────────────────────────────────────────
 
 describe('isInQuietHours()', () => {
@@ -527,10 +655,22 @@ describe('isInQuietHours()', () => {
 // ─── Scheduler respects quiet hours without consuming idempotency slot ────────
 
 describe('runReminderScheduler() — quiet-hours deferral', () => {
+  const originalAnchorHour = process.env.REMINDER_LOCAL_ANCHOR_HOUR;
+
   beforeEach(() => {
     vi.clearAllMocks();
+    process.env.REMINDER_LOCAL_ANCHOR_HOUR = '0';
     mockCreateNotificationWithEmail.mockResolvedValue({ success: true });
     mockSingle.mockResolvedValue({ data: { email: 'u@example.com' }, error: null });
+    mockCurrentBookingMaybeSingle.mockResolvedValue({
+      data: makeBookingRow(),
+      error: null,
+    });
+  });
+
+  afterEach(() => {
+    if (originalAnchorHour === undefined) delete process.env.REMINDER_LOCAL_ANCHOR_HOUR;
+    else process.env.REMINDER_LOCAL_ANCHOR_HOUR = originalAnchorHour;
   });
 
   it('does not mark reminder sent and skips delivery when user is in quiet hours', async () => {
@@ -559,8 +699,8 @@ describe('runReminderScheduler() — quiet-hours deferral', () => {
     const result = await runReminderScheduler();
 
     expect(result.success).toBe(true);
-    // No reminders marked as sent — INSERT must NOT have been called
-    expect(mockInsert).not.toHaveBeenCalled();
+    // No reminders marked as sent.
+    expect(mockUpsert).not.toHaveBeenCalled();
     // No notifications delivered
     expect(mockCreateNotificationWithEmail).not.toHaveBeenCalled();
     // Both tenant+host counted as skipped
@@ -578,7 +718,7 @@ describe('runReminderScheduler() — quiet-hours deferral', () => {
     mockMaybeSingle.mockResolvedValue({ data: null, error: null });
 
     // markReminderSent succeeds
-    mockInsert.mockResolvedValue({ error: null });
+    mockUpsert.mockResolvedValue({ error: null });
 
     // No quiet hours configured → should deliver
     mockGetPreferences.mockResolvedValue({
@@ -666,13 +806,15 @@ describe('runReminderScheduler() — payment deadline reminders', () => {
   it('sends a payment_deadline_tenant reminder for a Pending booking approaching its deadline', async () => {
     const row = {
       ...makeBookingRow('booking-payment-dl'),
+      status: 'Pending',
       created_at: new Date(Date.now() - 47 * 3_600_000).toISOString(), // ~1 h from 48-h deadline
     };
 
     setupForPaymentDeadline(row);
+    mockCurrentBookingMaybeSingle.mockResolvedValue({ data: row, error: null });
 
     // isReminderSent → not yet sent
-    mockInsert.mockResolvedValue({ error: null });
+    mockUpsert.mockResolvedValue({ error: null });
 
     const result = await runReminderScheduler();
 
@@ -682,19 +824,22 @@ describe('runReminderScheduler() — payment deadline reminders', () => {
       row.tenant_id,
       'booking_reminder',
       expect.objectContaining({ event: 'payment_deadline' }),
+      expect.objectContaining({ eventId: expect.any(String) }),
     );
   });
 
   it('does not send a duplicate payment deadline reminder on re-run', async () => {
     const row = {
       ...makeBookingRow('booking-payment-dl-dup'),
+      status: 'Pending',
       created_at: new Date(Date.now() - 47 * 3_600_000).toISOString(),
     };
 
     setupForPaymentDeadline(row);
+    mockCurrentBookingMaybeSingle.mockResolvedValue({ data: row, error: null });
 
-    // Already sent — unique_violation on insert
-    mockInsert.mockResolvedValue({ error: { code: '23505', message: 'unique' } });
+    // Already sent.
+    mockMaybeSingle.mockResolvedValueOnce({ data: { id: 'existing-reminder' }, error: null });
 
     const result = await runReminderScheduler();
 
@@ -718,11 +863,16 @@ describe('runReminderScheduler() — dispute reminders', () => {
   });
 
   it('sends dispute reminders to both tenant and host for a long-open Disputed booking', async () => {
-    const row = makeBookingRow('booking-dispute');
+    const row = {
+      ...makeBookingRow('booking-dispute'),
+      status: 'Disputed',
+      updated_at: new Date(Date.now() - 100 * 3_600_000).toISOString(),
+    };
 
     setupForDispute(row);
+    mockCurrentBookingMaybeSingle.mockResolvedValue({ data: row, error: null });
 
-    mockInsert.mockResolvedValue({ error: null });
+    mockUpsert.mockResolvedValue({ error: null });
 
     const result = await runReminderScheduler();
 
@@ -739,11 +889,18 @@ describe('runReminderScheduler() — dispute reminders', () => {
   });
 
   it('skips dispute reminders already sent (at-most-once delivery)', async () => {
-    const row = makeBookingRow('booking-dispute-dup');
+    const row = {
+      ...makeBookingRow('booking-dispute-dup'),
+      status: 'Disputed',
+      updated_at: new Date(Date.now() - 100 * 3_600_000).toISOString(),
+    };
 
     setupForDispute(row);
+    mockCurrentBookingMaybeSingle.mockResolvedValue({ data: row, error: null });
 
-    mockInsert.mockResolvedValue({ error: { code: '23505', message: 'unique' } });
+    mockMaybeSingle
+      .mockResolvedValueOnce({ data: { id: 'tenant-reminder' }, error: null })
+      .mockResolvedValueOnce({ data: { id: 'host-reminder' }, error: null });
 
     const result = await runReminderScheduler();
 

@@ -3,7 +3,7 @@
   "info": {
     "title": "Rentars API",
     "version": "1.0.0",
-    "description": "Backend API for Rentars — decentralized P2P rental platform on Stellar blockchain",
+    "description": "Backend API for Rentars — decentralized P2P rental platform on Stellar blockchain. This document is generated from the route and schema definitions in apps/backend/src; do not edit it by hand. Run `npm run openapi:generate` to regenerate and `npm run openapi:check` to validate drift in CI.",
     "contact": {
       "name": "Rentars Team",
       "email": "contact@rentars.io"
@@ -36,6 +36,43 @@
         "in": "header",
         "name": "X-Wallet-Address",
         "description": "Stellar wallet address for wallet-based authentication"
+      }
+    },
+    "parameters": {
+      "CursorParam": {
+        "name": "cursor",
+        "in": "query",
+        "required": false,
+        "description": "Opaque cursor returned as `cursor` in the previous page response. Omit to fetch the first page.",
+        "schema": { "type": "string" }
+      },
+      "LimitParam": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "description": "Maximum number of items to return per page.",
+        "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+      },
+      "IdempotencyKeyHeader": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": false,
+        "description": "Client-generated unique key (UUID recommended) used to make this request idempotent. Replaying the same key with the same payload returns the original response instead of creating a duplicate resource.",
+        "schema": { "type": "string", "minLength": 8, "maxLength": 128 }
+      }
+    },
+    "headers": {
+      "RateLimitRemaining": {
+        "description": "Number of requests remaining in the current rate limit window.",
+        "schema": { "type": "integer", "minimum": 0 }
+      },
+      "RateLimitReset": {
+        "description": "Unix timestamp (seconds) when the current rate limit window resets.",
+        "schema": { "type": "integer" }
+      },
+      "RetryAfter": {
+        "description": "Seconds to wait before retrying the request.",
+        "schema": { "type": "integer", "minimum": 0 }
       }
     },
     "schemas": {
@@ -170,17 +207,32 @@
       },
       "Error": {
         "type": "object",
+        "required": ["error", "message", "statusCode"],
         "properties": {
-          "error": { "type": "string" },
-          "message": { "type": "string" },
-          "statusCode": { "type": "integer" }
+          "error": { "type": "string", "description": "Machine-readable error code" },
+          "message": { "type": "string", "description": "Human-readable error description" },
+          "statusCode": { "type": "integer", "description": "HTTP status code" },
+          "requestId": { "type": "string", "description": "Correlation ID for support and log lookup" }
         }
       },
       "ValidationError": {
         "type": "object",
+        "required": ["error", "details"],
         "properties": {
           "error": { "type": "string", "example": "Validation Error" },
-          "details": { "type": "array", "items": { "type": "object" } }
+          "message": { "type": "string" },
+          "statusCode": { "type": "integer", "example": 400 },
+          "details": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["field", "message"],
+              "properties": {
+                "field": { "type": "string" },
+                "message": { "type": "string" }
+              }
+            }
+          }
         }
       },
       "Location": {
@@ -485,10 +537,52 @@
             "schema": { "$ref": "#/components/schemas/Error" }
           }
         }
+      },
+      "TooManyRequests": {
+        "description": "Too Many Requests - Rate limit exceeded",
+        "headers": {
+          "Retry-After": { "$ref": "#/components/headers/RetryAfter" },
+          "X-RateLimit-Remaining": { "$ref": "#/components/headers/RateLimitRemaining" },
+          "X-RateLimit-Reset": { "$ref": "#/components/headers/RateLimitReset" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
       }
     }
   },
   "paths": {
+    "/client-errors": {
+      "post": {
+        "summary": "Receive a client-side error report",
+        "description": "Accepts sanitised error reports from the browser. Stack traces and sensitive data must be stripped before sending. Always returns 204 regardless of payload validity.",
+        "tags": ["Monitoring"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "message": { "type": "string", "maxLength": 300 },
+                  "href": { "type": "string", "format": "uri", "maxLength": 2048 },
+                  "digest": { "type": "string", "maxLength": 64 },
+                  "context": { "type": "string", "maxLength": 100 },
+                  "timestamp": { "type": "string", "format": "date-time" },
+                  "requestId": { "type": "string", "maxLength": 64 },
+                  "stack": { "type": "string", "maxLength": 1000 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": { "description": "Accepted (always — response is not differentiated)" }
+        }
+      }
+    },
     "/health": {
       "get": {
         "summary": "Health check endpoint",
@@ -501,11 +595,20 @@
               "application/json": {
                 "schema": {
                   "type": "object",
+                  "required": ["status", "timestamp"],
                   "properties": {
                     "status": { "type": "string", "example": "ok" },
                     "timestamp": { "type": "string", "format": "date-time" }
                   }
                 }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable - dependency check failed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
               }
             }
           }
@@ -535,7 +638,8 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
-          "409": { "$ref": "#/components/responses/Conflict" }
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -561,7 +665,8 @@
               }
             }
           },
-          "401": { "$ref": "#/components/responses/Unauthorized" }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -592,14 +697,14 @@
           {
             "name": "page",
             "in": "query",
-            "description": "Page number for pagination",
-            "schema": { "type": "integer", "default": 1 }
+            "description": "Page number for offset pagination",
+            "schema": { "type": "integer", "minimum": 1, "default": 1 }
           },
           {
             "name": "limit",
             "in": "query",
             "description": "Items per page",
-            "schema": { "type": "integer", "default": 20 }
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
           }
         ],
         "responses": {
@@ -610,14 +715,19 @@
                 "schema": { "$ref": "#/components/schemas/PropertyListResponse" }
               }
             }
-          }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       },
       "post": {
         "summary": "Create property",
-        "description": "Create a new property listing (owner only)",
+        "description": "Create a new property listing (owner only). Supports the Idempotency-Key header to prevent duplicate listings on retry.",
         "tags": ["Properties"],
         "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKeyHeader" }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -637,7 +747,9 @@
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
           "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" }
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -698,6 +810,7 @@
               }
             }
           },
+          "400": { "$ref": "#/components/responses/BadRequest" },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "403": { "$ref": "#/components/responses/Forbidden" },
           "404": { "$ref": "#/components/responses/NotFound" }
@@ -728,29 +841,35 @@
     "/api/bookings": {
       "get": {
         "summary": "List bookings",
-        "description": "Get bookings for the authenticated user",
+        "description": "Get bookings for the authenticated user using cursor pagination. Pass the `cursor` from the previous response to fetch the next page; `has_more` indicates whether more pages exist.",
         "tags": ["Bookings"],
         "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/CursorParam" },
+          { "$ref": "#/components/parameters/LimitParam" }
+        ],
         "responses": {
           "200": {
             "description": "Bookings list",
             "content": {
               "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": { "$ref": "#/components/schemas/Booking" }
-                }
+                "schema": { "$ref": "#/components/schemas/BookingListResponse" }
               }
             }
           },
-          "401": { "$ref": "#/components/responses/Unauthorized" }
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       },
       "post": {
         "summary": "Create booking",
-        "description": "Create a new booking for a property",
+        "description": "Create a new booking for a property. Supports the Idempotency-Key header so retries do not create duplicate bookings.",
         "tags": ["Bookings"],
         "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKeyHeader" }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -764,12 +883,14 @@
             "description": "Booking created",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Booking" }
+                "schema": { "$ref": "#/components/schemas/BookingDetail" }
               }
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -793,11 +914,12 @@
             "description": "Booking details",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Booking" }
+                "schema": { "$ref": "#/components/schemas/BookingDetail" }
               }
             }
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "404": { "$ref": "#/components/responses/NotFound" }
         }
       },
@@ -828,12 +950,15 @@
             "description": "Booking updated",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Booking" }
+                "schema": { "$ref": "#/components/schemas/BookingDetail" }
               }
             }
           },
+          "400": { "$ref": "#/components/responses/BadRequest" },
           "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
         }
       },
       "delete": {
@@ -853,7 +978,9 @@
         "responses": {
           "204": { "description": "Booking cancelled" },
           "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
         }
       }
     },
@@ -873,7 +1000,8 @@
                 }
               }
             }
-          }
+          },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -911,7 +1039,8 @@
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" }
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -963,7 +1092,8 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -992,21 +1122,21 @@
             }
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
     "/api/v1/notifications": {
       "get": {
         "summary": "List notifications",
-        "description": "Get one offset-paginated page of notifications owned by the authenticated user. Filter by category and unread state.",
+        "description": "Get notifications for the authenticated user using cursor pagination. Pass the `cursor` from the previous response to fetch the next page.",
         "tags": ["Notifications"],
         "security": [{ "bearerAuth": [] }],
         "parameters": [
-          { "name": "page", "in": "query", "schema": { "type": "integer", "minimum": 1 } },
-          { "name": "pageSize", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100 } },
-          { "name": "category", "in": "query", "schema": { "$ref": "#/components/schemas/NotificationCategory" } },
-          { "name": "unread", "in": "query", "schema": { "type": "boolean" } }
+          { "$ref": "#/components/parameters/CursorParam" },
+          { "$ref": "#/components/parameters/LimitParam" }
         ],
         "responses": {
           "200": {
@@ -1017,7 +1147,9 @@
               }
             }
           },
-          "401": { "$ref": "#/components/responses/Unauthorized" }
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
         }
       }
     },
@@ -1093,7 +1225,41 @@
               }
             }
           },
-          "401": { "$ref": "#/components/responses/Unauthorized" }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
+        }
+      }
+    },
+    "/api/v1/host/profile/legacy": {
+      "get": {
+        "summary": "Get user profile (deprecated)",
+        "description": "Deprecated alias of GET /api/v1/host/profile. Use GET /api/v1/host/profile instead; this route will be removed after the sunset date.",
+        "tags": ["Profile"],
+        "deprecated": true,
+        "x-sunset": "2026-12-31",
+        "x-replacement": {
+          "method": "GET",
+          "path": "/api/v1/host/profile"
+        },
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "User profile",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UserProfile" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "410": {
+            "description": "Gone - route removed after sunset date",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
         }
       }
     }

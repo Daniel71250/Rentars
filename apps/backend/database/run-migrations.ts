@@ -31,6 +31,70 @@ interface Migration {
   content: string;
 }
 
+/**
+ * Safety-metadata header fields required on every migration the runner has
+ * not yet applied. Mirrors scripts/validate-migration-safety.ts and
+ * database/MIGRATIONS_NAMING.md; applied (recorded) migrations are
+ * grandfathered, exactly like the checksum lock file.
+ */
+const SAFETY_FIELDS = [
+  'migration',
+  'reversible',
+  'risk',
+  'locking',
+  'backfill',
+  'data-loss',
+  'recovery',
+  'reviewed-by',
+  'reviewed-at',
+] as const;
+
+const SAFETY_REVERSIBLE = new Set(['yes', 'no', 'forward-fix-only']);
+
+/** Parse the leading `-- key: value` header block of a migration file. */
+function parseSafetyHeader(content: string): Map<string, string> {
+  const fields = new Map<string, string>();
+  for (const rawLine of content.split('\n')) {
+    const line = rawLine.trim();
+    if (line.length > 0 && !line.startsWith('--')) break; // header ends at first SQL line
+    if (!line.startsWith('--')) continue;
+    const body = line.replace(/^--\s*/, '');
+    const colon = body.indexOf(':');
+    if (colon === -1) continue;
+    const key = body.slice(0, colon).trim().toLowerCase();
+    const value = body.slice(colon + 1).trim();
+    if ((SAFETY_FIELDS as readonly string[]).includes(key)) fields.set(key, value);
+  }
+  return fields;
+}
+
+/**
+ * Validate the safety header of a pending migration. Returns an error string
+ * describing the first violation, or null when the header is complete.
+ */
+function validateSafetyHeader(filename: string, content: string): string | null {
+  const fields = parseSafetyHeader(content);
+  const missing = SAFETY_FIELDS.filter((f) => !fields.get(f) || fields.get(f)!.trim().length === 0);
+  if (missing.length === SAFETY_FIELDS.length) {
+    return `missing required safety-metadata header (see database/MIGRATIONS_NAMING.md)`;
+  }
+  if (missing.length > 0) {
+    return `missing header field(s): ${missing.join(', ')}`;
+  }
+  const baseName = filename.replace(/\.sql$/, '');
+  if (fields.get('migration') !== baseName) {
+    return `header "migration" value "${fields.get('migration')}" does not match filename "${baseName}"`;
+  }
+  if (!SAFETY_REVERSIBLE.has(fields.get('reversible')!)) {
+    return `invalid "reversible" value "${fields.get('reversible')}" (yes | no | forward-fix-only)`;
+  }
+  if (fields.get('risk') === 'critical' && fields.get('data-loss') !== 'none' && fields.get('recovery') === 'none') {
+    return 'risk=critical with data-loss requires a non-"none" recovery path';
+  }
+  return null;
+}
+
+
 interface AppliedMigration {
   migration_name: string;
   migration_prefix: number;
@@ -306,6 +370,16 @@ async function runMigrations(dryRun = false): Promise<void> {
     console.log('\nApplying migrations...\n');
 
     for (const migration of pending) {
+      // Safety-metadata gate: every not-yet-applied migration must carry the
+      // documented header. This mirrors the CI validator so an unsafe file can
+      // never be applied even when running the runner outside CI.
+      const headerError = validateSafetyHeader(migration.filename, migration.content);
+      if (headerError) {
+        throw new Error(
+          `Safety metadata validation failed for ${migration.filename}: ${headerError}`
+        );
+      }
+
       console.log(`Applying ${migration.filename}...`);
       await client.query('BEGIN');
       try {

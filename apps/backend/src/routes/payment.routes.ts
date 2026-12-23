@@ -29,6 +29,7 @@ import {
   requestRefund,
   getReceipt,
   getReceiptDownloadUrl,
+  downloadReceipt,
 } from '@/controllers/payment.controller.js';
 import { handlePaymentCallback } from '@/controllers/paymentCallback.controller.js';
 
@@ -56,6 +57,11 @@ router.post(
   json(), // parse body after raw capture
   handlePaymentCallback,
 );
+
+// Receipt routes are declared before parameterised payment routes.
+router.get('/booking/:bookingId/receipt', authenticate, bookingRateLimiter, getReceipt);
+router.get('/booking/:bookingId/receipt/download', authenticate, bookingRateLimiter, getReceiptDownloadUrl);
+router.get('/receipts/:receiptId/download', authenticate, bookingRateLimiter, downloadReceipt);
 
 // ── Authenticated tenant routes ───────────────────────────────────────────────
 
@@ -134,22 +140,5 @@ router.get('/:id/refund/status', bookingRateLimiter, getRefundStatus);
  * requests cannot exceed the remaining refundable (captured) balance.
  */
 router.post('/:id/refund', bookingRateLimiter, requestRefund);
-
-/**
- * GET /api/v1/payments/:id/receipt
- *
- * Return the immutable receipt snapshot for the booking's completed payment.
- * Only available once the relevant transaction reaches its documented state
- * and only to authorized booking participants.
- */
-router.get('/:id/receipt', bookingRateLimiter, getReceipt);
-
-/**
- * GET /api/v1/payments/:id/receipt/download
- *
- * Issue a short-lived signed URL for downloading the receipt PDF. The signed
- * URL is scoped to the requesting participant and expires quickly.
- */
-router.get('/:id/receipt/download', bookingRateLimiter, getReceiptDownloadUrl);
 
 export default router;

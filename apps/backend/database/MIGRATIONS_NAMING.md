@@ -1,5 +1,12 @@
 # Migration Naming Convention
 
+Operator-facing classification of every existing migration (reversible /
+forward-fix-only / irreversible, with recovery paths) lives in
+[`MIGRATION_REVERSIBILITY.md`](./MIGRATION_REVERSIBILITY.md). The required
+safety-metadata header for **new** migrations is specified at the end of this
+document and enforced by CI (`bun run validate:migration-safety`) and by the
+runner (`bun run database/run-migrations.ts`) at apply time.
+
 ## Current situation — existing duplicatesThe following numeric prefixes are shared by multiple migration files. These files
 have already been applied to deployed environments and **must not be renamed** (renaming
 an applied migration confuses any migration-state tracker and is hard to reverse in
@@ -181,4 +188,113 @@ bun run validate:migrations --dry-run
 # Or use the Supabase CLI against your local stack
 supabase db reset          # resets and re-applies all migrations
 supabase migration up       # applies pending migrations
+```
+
+---
+
+## Migration safety metadata (required for all new migrations)
+
+Every new migration file **must** include a header block before any DDL.
+The CI validator (`scripts/validate-migration-safety.ts`) parses this block
+and fails the build if any required field is missing or if a destructive DDL
+statement appears without a matching `recovery` entry.
+
+### Header format
+
+```sql
+-- migration: <filename without .sql>
+-- reversible: yes | no | forward-fix-only
+-- risk: low | medium | high | critical
+-- locking: <none | ACCESS SHARE | SHARE | SHARE ROW EXCLUSIVE | EXCLUSIVE | ACCESS EXCLUSIVE>
+-- backfill: <none | inline | batched-background | manual>
+-- data-loss: none | <human-readable description of exactly which data is affected>
+-- recovery: <none | restore-from-backup | forward-fix | manual-sql — brief procedure>
+-- reviewed-by: <github handle or "automation">
+-- reviewed-at: <YYYY-MM-DD>
+```
+
+Field rules:
+
+| Field | Required | Allowed values / notes |
+|---|---|---|
+| `migration` | yes | Must match the filename (without `.sql`). Used to detect copy-paste errors. |
+| `reversible` | yes | `yes` → a `*.down.sql` or inline `ROLLBACK` path exists. `no` → data written after apply cannot be un-written without a restore. `forward-fix-only` → schema change is safe to roll forward but not back. |
+| `risk` | yes | `low` → index, comment, non-null default column. `medium` → FK, CHECK, trigger, non-exclusive lock. `high` → backfill, long lock, cascade. `critical` → DROP, truncate, PII column, RLS policy removal, payment/booking tables. |
+| `locking` | yes | Postgres lock mode that the most aggressive statement in this migration acquires. `none` if only SELECTs/INSERTs with no lock. Use `ACCESS EXCLUSIVE` for `ALTER TABLE … ADD COLUMN NOT NULL` without default, any DROP, or TRUNCATE. |
+| `backfill` | yes | `none` if no UPDATE/INSERT on existing rows. `inline` if the migration itself back-fills. `batched-background` if a separate job runs after apply. `manual` if an operator must run a script. |
+| `data-loss` | yes | `none` for additive changes. For destructive changes, name exactly which table/column/rows are affected and under what condition. |
+| `recovery` | yes | For `data-loss: none` write `none`. For any other value, describe the recovery path (`restore-from-backup`, `forward-fix:<migration-number>`, `manual-sql:<snippet>`). |
+| `reviewed-by` | yes | GitHub handle of the reviewer, or `automation` for auto-generated migrations. |
+| `reviewed-at` | yes | ISO date of approval. |
+
+### Reversibility quick guide
+
+| `reversible` value | Meaning | Pre-deployment requirement |
+|---|---|---|
+| `yes` | The migration can be rolled back by applying the `.down.sql` file or by running inline SQL that is documented in `recovery`. | None beyond normal review. |
+| `forward-fix-only` | The schema change is safe (additive, no data loss) but rolling back the application to the previous version would break without the new columns. Ship the application code first, or deploy both together. | Document application deployment order in the PR. |
+| `no` | Applying this migration and writing data after it cannot be safely undone without restoring from backup. This includes DROP, TRUNCATE, NOT NULL constraint on a populated column without a default, and removing RLS policies that protect user data. | Requires: (1) a backup taken immediately before apply, (2) a named backup ID in `recovery`, and (3) a named approver in `reviewed-by`. CI blocks merge if `risk: critical` and `recovery: none`. |
+
+### Destructive DDL — additional pre-deployment gates
+
+A migration is flagged **destructive** when it contains any of:
+
+- `DROP TABLE`, `DROP COLUMN`, `DROP INDEX … CONCURRENTLY` on a loaded table
+- `TRUNCATE`
+- `ALTER TABLE … ALTER COLUMN … TYPE` that narrows the domain
+- `ALTER TABLE … DROP CONSTRAINT` on a constraint that enforces business invariants
+- `REVOKE` or `DROP POLICY` on tables that hold bookings, payments, or PII
+
+For any destructive migration the following are **required before CI merges**:
+
+1. `risk` is `high` or `critical`.
+2. `data-loss` is non-empty and names the affected table and rows.
+3. `recovery` names either `restore-from-backup` (with a note that the backup must be taken immediately before apply) or a specific `forward-fix` migration number.
+4. `reviewed-by` is a named human (not `automation`).
+
+### Examples
+
+**Additive / low risk (safe to merge at any time):**
+
+```sql
+-- migration: 00103_add_moderation_note_to_audit_logs
+-- reversible: yes
+-- risk: low
+-- locking: none
+-- backfill: none
+-- data-loss: none
+-- recovery: none
+-- reviewed-by: @alice
+-- reviewed-at: 2026-12-21
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS moderation_note TEXT;
+```
+
+**Backfill / medium risk:**
+
+```sql
+-- migration: 00104_backfill_original_rating_snapshots
+-- reversible: forward-fix-only
+-- risk: medium
+-- locking: ACCESS SHARE
+-- backfill: inline
+-- data-loss: none
+-- recovery: none
+-- reviewed-by: @bob
+-- reviewed-at: 2026-12-21
+UPDATE reviews SET original_rating = rating WHERE original_rating IS NULL;
+```
+
+**Destructive / critical:**
+
+```sql
+-- migration: 00105_drop_deprecated_price_per_night
+-- reversible: no
+-- risk: critical
+-- locking: ACCESS EXCLUSIVE
+-- backfill: none
+-- data-loss: properties.price_per_night — column dropped; data irretrievable after apply
+-- recovery: restore-from-backup — take backup immediately before applying; backup ID must be recorded in the deployment manifest
+-- reviewed-by: @carol
+-- reviewed-at: 2026-12-21
+ALTER TABLE properties DROP COLUMN IF EXISTS price_per_night;
 ```
