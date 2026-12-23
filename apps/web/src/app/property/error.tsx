@@ -56,15 +56,21 @@ export default function PropertyError({ error, reset }: PropertyErrorProps) {
       : t('errors.property.description');
 
   return (
-    <ErrorContent
-      error={error}
-      reset={retryable ? reset : undefined}
-      context="property-error"
-      title={t('errors.property.title')}
-      description={description}
-      retryLabel={t('errors.retry')}
-      retryAriaLabel={t('errors.retryAriaLabel')}
-    />
+    <>
+      <AsyncStateAnnouncer
+        state="error"
+        message={t('errors.property.announcement')}
+      />
+      <ErrorContent
+        error={error}
+        reset={reset}
+        context="property-error"
+        title={t('errors.property.title')}
+        description={t('errors.property.description')}
+        retryLabel={t('errors.retry')}
+        retryAriaLabel={t('errors.retryAriaLabel')}
+      />
+    </>
   );
 }
 </｜｜DSML｜｜ parameter>
