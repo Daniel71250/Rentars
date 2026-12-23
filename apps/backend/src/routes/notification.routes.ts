@@ -8,6 +8,7 @@ import {
   listNotificationsCursorHandler,
   unreadCountHandler,
   bulkReadNotifications,
+  bulkDeleteNotifications,
   readAllNotifications,
   readNotification,
   registerPushSubscription,
@@ -18,7 +19,10 @@ import {
 } from '../controllers/notification.controller.js';
 import { authenticate } from '../middleware/auth.middleware.js';
 import { validatePagination } from '../validators/pagination.validator.js';
-import { bulkMarkAsReadSchema } from '../validators/notification.validator.js';
+import {
+  bulkDeleteNotificationsSchema,
+  bulkMarkAsReadSchema,
+} from '../validators/notification.validator.js';
 import { validateBody } from '../validators/booking.validator.js';
 
 const router = Router();
@@ -26,8 +30,8 @@ const router = Router();
 // ─── Static paths must be registered before /:id ─────────────────────────────
 // Express matches routes in order of registration. Any literal path segment
 // that could be confused with a UUID param (cursor, unread-count, preferences,
-// manage-preferences, bulk-read, read-all, clear-all, push/*) must be declared
-// before the wildcard GET /:id route.
+// manage-preferences, bulk-read, bulk-delete, read-all, clear-all, push/*)
+// must be declared before the wildcard GET /:id route.
 
 // GET /api/v1/notifications  (supports ?category=, ?unread=true, ?page=, ?pageSize=)
 router.get('/', authenticate, validatePagination, listNotifications);
@@ -40,6 +44,14 @@ router.get('/unread-count', authenticate, unreadCountHandler);
 
 // POST /api/v1/notifications/bulk-read  (ownership-scoped, idempotent)
 router.post('/bulk-read', authenticate, validateBody(bulkMarkAsReadSchema), bulkReadNotifications);
+
+// DELETE /api/v1/notifications/bulk-delete (ownership-scoped; preserves payment/dispute events)
+router.delete(
+  '/bulk-delete',
+  authenticate,
+  validateBody(bulkDeleteNotificationsSchema),
+  bulkDeleteNotifications,
+);
 
 // PATCH /api/v1/notifications/read-all  (ownership-scoped, idempotent; ?category= optional)
 router.patch('/read-all', authenticate, readAllNotifications);

@@ -24,6 +24,11 @@ export const NotificationTypeSchema = z.enum([
 export const NotificationCategorySchema = z.enum([
   'booking',
   'payment',
+  'review',
+  'dispute',
+  'message',
+  'moderation',
+  'social',
   'account',
   'system',
 ]);

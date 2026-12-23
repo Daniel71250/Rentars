@@ -63,6 +63,9 @@ import {
   getExchangeRates,
   refreshExchangeRates,
   convertUsdc,
+  convertUsdcForQuote,
+  classifyProviderError,
+  ExchangeRateProviderError,
   SUPPORTED_DISPLAY_CURRENCIES,
 } from '../../src/services/exchangeRate.service.js';
 
@@ -176,6 +179,34 @@ describe('exchangeRate.service', () => {
       mockCacheGet.mockImplementation(async () => null);
       const result = await getExchangeRates();
       expect(result.rates.USD).toBe(1);
+    });
+
+    it('classifies provider timeout and malformed-response failures', async () => {
+      expect(classifyProviderError(new ExchangeRateProviderError('timeout', 'timed out'))).toBe('timeout');
+      expect(
+        classifyProviderError(new ExchangeRateProviderError('malformed_response', 'missing rates')),
+      ).toBe('malformed_response');
+    });
+
+    it('does not use stale or indicative rates for payment quotes', () => {
+      const stale = {
+        ...MOCK_CACHED_RATES,
+        source: 'test',
+        rounding: 'HALF_UP',
+        fetched_at: Date.now() - 10 * 60 * 1_000,
+        expires_at: Date.now() - 1_000,
+        freshness: 'stale' as const,
+        stale: true,
+        indicative: false,
+      };
+      expect(() => convertUsdcForQuote(100, 'EUR', stale)).toThrow();
+
+      const indicative = {
+        ...stale,
+        freshness: 'indicative' as const,
+        indicative: true,
+      };
+      expect(() => convertUsdcForQuote(100, 'EUR', indicative)).toThrow();
     });
 
     it('returns stale:true fallback with zero-rates when everything fails and in-process cache is empty', async () => {

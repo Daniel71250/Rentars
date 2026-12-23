@@ -1394,15 +1394,25 @@ export class BookingService {
     });
 
     try {
-      const escrowResponse = await trustlessWorkClient.createBookingEscrow({
-        propertyId: property_id,
-        bookingId,
-        buyerAddress: buyerStellarAddress,
-        sellerAddress: ownerStellarAddress,
-        amountUsdc: String(chargedTotal),
-        checkIn: check_in,
-        checkOut: check_out,
-      });
+      const escrowOperationKey = `escrow-create:${bookingId}`;
+      const escrowResponse = await trustlessWorkClient.createBookingEscrow(
+        {
+          propertyId: property_id,
+          bookingId,
+          buyerAddress: buyerStellarAddress,
+          sellerAddress: ownerStellarAddress,
+          amountUsdc: String(chargedTotal),
+          checkIn: check_in,
+          checkOut: check_out,
+        },
+        {
+          context: {
+            operationKey: escrowOperationKey,
+            bookingId,
+            operation: 'escrow.create',
+          },
+        },
+      );
       escrowId = escrowResponse.escrowId;
 
       loggingService.logBlockchainOperation('createEscrow', {

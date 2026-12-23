@@ -10,7 +10,6 @@ import type { NotificationType } from './notification.service.js';
 import {
   classifyProviderError,
   createDeliveryAttempt,
-  markDeliveryAttemptFailed,
   markDeliveryAttemptSucceeded,
   scheduleDeliveryRetry,
   deadLetterDeliveryAttempt,
@@ -332,12 +331,24 @@ export async function sendPushToUser(
       if (isTerminalPushStatus(res.status)) {
         // Permanent provider rejection — delete so retries stop.
         await removePushSubscription(userId, sub.endpoint);
+        await deadLetterDeliveryAttempt(attempt.data.id, `push_http_${res.status}`);
         console.warn(
           `[PushService] Removed invalid subscription (${res.status}) for user ${userId} at ${redactPushEndpoint(sub.endpoint)}`
         );
       } else if (res.ok) {
+        await markDeliveryAttemptSucceeded(attempt.data.id);
         sent++;
       } else {
+        const classification = classifyPushResponse(res.status);
+        if (classification === 'permanent') {
+          await deadLetterDeliveryAttempt(attempt.data.id, `push_http_${res.status}`);
+        } else {
+          await scheduleDeliveryRetry(
+            attempt.data.id,
+            new Date(Date.now() + 60_000),
+            `push_http_${res.status}`,
+          );
+        }
         console.warn(
           `[PushService] Transient push failure (${res.status}) for user ${userId} at ${redactPushEndpoint(sub.endpoint)}`
         );
@@ -345,6 +356,12 @@ export async function sendPushToUser(
     } catch (err) {
       // Never log the raw endpoint or keys — only the redacted origin.
       const message = err instanceof Error ? err.message : 'unknown error';
+      const classification = classifyProviderError(err);
+      if (classification === 'permanent') {
+        await deadLetterDeliveryAttempt(attempt.data.id, 'push_network_error');
+      } else {
+        await scheduleDeliveryRetry(attempt.data.id, new Date(Date.now() + 60_000), 'push_network_error');
+      }
       console.error(
         `[PushService] Failed to send push to ${redactPushEndpoint(sub.endpoint)}: ${message}`
       );

@@ -1,5 +1,6 @@
 import { getRpcHealth } from '@/blockchain/soroban.js';
 import { validateContractRegistry } from '@/blockchain/contractRegistry.js';
+import { trustlessWorkClient } from '@/blockchain/trustlessWork.js';
 import { pingRedis } from '@/config/redis.js';
 import { supabase } from '@/config/supabase.js';
 import { type Request, type Response, Router } from 'express';
@@ -30,20 +31,37 @@ export interface EscrowProviderHealth {
  * Resolve the escrow provider availability from the blockchain RPC probe and
  * the escrow circuit breaker state. Never throws.
  */
-export function getEscrowProviderHealth(blockchainStatus: HealthStatus): EscrowProviderHealth {
+export function getEscrowProviderHealth(
+  blockchainStatus: HealthStatus,
+  trustlessHealth?: { state: string; failures: number; openedAt?: number },
+): EscrowProviderHealth {
+  const breakerState = trustlessHealth?.state?.toLowerCase() ?? 'unknown';
+  const breakerUnavailable = breakerState === 'open';
+  const breakerDegraded = breakerState === 'half_open';
+
   const availability: ProviderAvailability =
-    blockchainStatus === 'not_configured'
+    blockchainStatus === 'not_configured' && !trustlessHealth
       ? 'not_configured'
-      : blockchainStatus === 'ok'
-        ? 'available'
-        : 'unavailable';
+      : blockchainStatus === 'error' || breakerUnavailable
+        ? 'unavailable'
+        : blockchainStatus === 'ok' || breakerState === 'closed'
+          ? breakerDegraded ? 'degraded' : 'available'
+          : breakerDegraded
+            ? 'degraded'
+            : 'unknown';
 
   return {
     provider: 'trustless_work',
     availability,
     circuitBreaker: {
-      state: 'unknown',
-      openedAt: null,
+      state:
+        breakerState === 'closed' || breakerState === 'open' || breakerState === 'half_open'
+          ? breakerState
+          : 'unknown',
+      openedAt:
+        typeof trustlessHealth?.openedAt === 'number'
+          ? new Date(trustlessHealth.openedAt).toISOString()
+          : null,
       retryAfterMs: null,
     },
     reconciliation: {
